@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import io
+import json
 import threading
 import webbrowser
 import zipfile
@@ -38,6 +39,14 @@ from youtube_ready.web.jobs import (
     update_thumbnail_variant,
     upload_thumbnail_asset,
     upload_thumbnail_frame,
+    create_thumbnail_concepts,
+    refine_thumbnail_design,
+    restore_thumbnail_version,
+    upload_thumbnail_reference,
+    set_thumbnail_asset_role,
+    thumbnail_test_manifest,
+    thumbnail_contact_sheet,
+    record_thumbnail_test,
 )
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -232,7 +241,16 @@ def generate_thumbnail_variants_route(job_id: str, payload: dict = Body(default=
         raise HTTPException(404, "unknown job")
     style_intent = str(payload.get("style_intent") or "balanced")
     try:
-        generate_thumbnail_plan_for_job(job, style_intent=style_intent)
+        fixed_title = str(payload.get("fixed_title") or "").strip()
+        if fixed_title:
+            generate_thumbnail_plan_for_job(job, style_intent=style_intent, fixed_title=fixed_title)
+        else:
+            generate_thumbnail_plan_for_job(job, style_intent=style_intent)
+        package = job.result.thumbnail_variants
+        if package and package.variants and payload.get("experiment_mode", "thumbnail_only") == "thumbnail_only":
+            create_thumbnail_concepts(job, package.variants[0].variant_id, keep_planned_lead=True)
+        if payload.get("render"):
+            continue_thumbnail_render(job)
     except (ValueError, FileNotFoundError) as exc:
         raise HTTPException(400, str(exc)) from exc
     return job.as_dict()
@@ -286,8 +304,118 @@ def best_take_route(job_id: str, variant_id: str) -> dict:
     return job.as_dict()["thumbnail_variants"]
 
 
+# ---- Background library (local, shared by every session) ----
+@app.get("/api/backgrounds")
+def list_backgrounds_route() -> dict:
+    from youtube_ready import background_library
+    return {"backgrounds": background_library.list_backgrounds()}
+
+
+@app.get("/api/backgrounds/{filename}")
+def background_file_route(filename: str) -> FileResponse:
+    from youtube_ready import background_library
+    try:
+        return FileResponse(background_library.resolve(filename))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@app.post("/api/backgrounds")
+async def add_background_route(image: UploadFile) -> dict:
+    import tempfile as _tempfile
+
+    from youtube_ready import background_library
+    with _tempfile.NamedTemporaryFile(delete=False, suffix=Path(image.filename or "bg.jpg").suffix or ".jpg") as tmp:
+        tmp.write(await image.read())
+        tmp_path = Path(tmp.name)
+    try:
+        background_library.add_background_file(tmp_path, image.filename or "background")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return {"backgrounds": background_library.list_backgrounds()}
+
+
+@app.delete("/api/backgrounds/{filename}")
+def delete_background_route(filename: str) -> dict:
+    from youtube_ready import background_library
+    try:
+        background_library.delete_background(filename)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {"backgrounds": background_library.list_backgrounds()}
+
+
+@app.post("/api/jobs/{job_id}/thumbnail-variants/{variant_id}/background")
+def use_background_route(job_id: str, variant_id: str, payload: dict = Body(default={})) -> dict:
+    from youtube_ready.web.jobs import use_library_background
+    job = JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(404, "unknown job")
+    try:
+        use_library_background(job, variant_id, str(payload.get("filename", "")))
+    except (ValueError, KeyError, FileNotFoundError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return job.as_dict()["thumbnail_variants"]
+
+
+@app.post("/api/jobs/{job_id}/thumbnail-variants/{variant_id}/background/save-scene")
+def save_scene_route(job_id: str, variant_id: str) -> dict:
+    from youtube_ready import background_library
+    from youtube_ready.web.jobs import save_scene_to_library
+    job = JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(404, "unknown job")
+    try:
+        save_scene_to_library(job, variant_id)
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"backgrounds": background_library.list_backgrounds()}
+
+
+@app.post("/api/jobs/{job_id}/thumbnail-variants/{variant_id}/template-previews")
+def template_previews_route(job_id: str, variant_id: str) -> dict:
+    from youtube_ready.web.jobs import template_previews_for_variant
+
+    job = JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(404, "unknown job")
+    try:
+        return {"previews": template_previews_for_variant(job, variant_id)}
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/jobs/{job_id}/thumbnail-variants/{variant_id}/nearby-frames")
+def scan_nearby_route(job_id: str, variant_id: str) -> dict:
+    from youtube_ready.web.jobs import scan_nearby_for_variant
+
+    job = JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(404, "unknown job")
+    try:
+        return {"frames": scan_nearby_for_variant(job, variant_id)}
+    except (ValueError, KeyError, FileNotFoundError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/jobs/{job_id}/thumbnail-variants/{variant_id}/nearby-frames/use")
+def use_nearby_route(job_id: str, variant_id: str, payload: dict = Body(default={})) -> dict:
+    from youtube_ready.web.jobs import use_nearby_frame
+
+    job = JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(404, "unknown job")
+    try:
+        use_nearby_frame(job, variant_id, str(payload.get("filename", "")))
+    except (ValueError, KeyError, FileNotFoundError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return job.as_dict()["thumbnail_variants"]
+
+
 @app.post("/api/jobs/{job_id}/thumbnail-variants/{variant_id}/upload")
-async def upload_variant_frame_route(job_id: str, variant_id: str, image: UploadFile) -> dict:
+def upload_variant_frame_route(job_id: str, variant_id: str, image: UploadFile) -> dict:
     job = JOBS.get(job_id)
     if job is None:
         raise HTTPException(404, "unknown job")
@@ -327,12 +455,26 @@ def remove_variant_asset_route(job_id: str, variant_id: str, filename: str) -> d
 
 
 @app.post("/api/jobs/{job_id}/thumbnail-variants/{variant_id}/assets")
-async def upload_variant_asset_route(job_id: str, variant_id: str, image: UploadFile) -> dict:
+def upload_variant_asset_route(job_id: str, variant_id: str, image: UploadFile) -> dict:
+    job = JOBS.get(job_id)
+    if job is None or job.result is None:
+        raise HTTPException(404, "unknown job")
+    try:
+        upload_thumbnail_asset(job, variant_id, image)
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return job.as_dict()["thumbnail_variants"]
+
+
+@app.post("/api/jobs/{job_id}/thumbnail-variants/{variant_id}/elements")
+def add_thumbnail_element_route(job_id: str, variant_id: str, payload: dict = Body(default={})) -> dict:
+    from youtube_ready.web.jobs import add_thumbnail_element
+
     job = JOBS.get(job_id)
     if job is None:
         raise HTTPException(404, "unknown job")
     try:
-        upload_thumbnail_asset(job, variant_id, image)
+        add_thumbnail_element(job, variant_id, str(payload.get("kind", "")), payload.get("color"))
     except (ValueError, KeyError) as exc:
         raise HTTPException(400, str(exc)) from exc
     return job.as_dict()["thumbnail_variants"]
@@ -357,9 +499,16 @@ def download_all_variants(job_id: str) -> StreamingResponse:
         raise HTTPException(404, "unknown job")
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        package = job.result.thumbnail_variants
+        archive.writestr("experiment.json", json.dumps(thumbnail_test_manifest(package), indent=2))
+        archive.writestr("contact-sheet.jpg", thumbnail_contact_sheet(package))
         for variant in job.result.thumbnail_variants.variants:
             if variant.rendered_path and Path(variant.rendered_path).is_file():
                 archive.write(variant.rendered_path, arcname=f"variant-{variant.strategy}.jpg")
+                for width in (320, 168):
+                    preview = Path(variant.rendered_path).with_name(f"{Path(variant.rendered_path).stem}-{width}.jpg")
+                    if preview.is_file():
+                        archive.write(preview, arcname=f"previews/{variant.strategy}-{width}.jpg")
     buffer.seek(0)
     return StreamingResponse(
         buffer,
@@ -542,5 +691,119 @@ def cli_main(host: str, port: int, output_root: str, open_browser: bool) -> None
     uvicorn.run(app, host=host, port=port, log_level="warning")
 
 
+@app.post("/api/jobs/{job_id}/thumbnail-variants/{variant_id}/concepts")
+def thumbnail_concepts_route(job_id: str, variant_id: str) -> dict:
+    job = JOBS.get(job_id)
+    if job is None or job.result is None:
+        raise HTTPException(404, "unknown job")
+    try:
+        create_thumbnail_concepts(job, variant_id)
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return job.as_dict()
+
+
+@app.post("/api/jobs/{job_id}/thumbnail-variants/{variant_id}/refine")
+def thumbnail_refine_route(job_id: str, variant_id: str, payload: dict = Body(...)) -> dict:
+    job = JOBS.get(job_id)
+    if job is None or job.result is None:
+        raise HTTPException(404, "unknown job")
+    try:
+        refine_thumbnail_design(job, variant_id, str(payload.get("action", "")), payload.get("layer_id"))
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return job.as_dict()["thumbnail_variants"]
+
+
+@app.post("/api/jobs/{job_id}/thumbnail-variants/{variant_id}/restore")
+def thumbnail_restore_route(job_id: str, variant_id: str, payload: dict = Body(...)) -> dict:
+    job = JOBS.get(job_id)
+    if job is None or job.result is None:
+        raise HTTPException(404, "unknown job")
+    try:
+        restore_thumbnail_version(job, variant_id, int(payload.get("index", -1)))
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return job.as_dict()["thumbnail_variants"]
+
+
+@app.post("/api/jobs/{job_id}/thumbnail-variants/{variant_id}/reference")
+def thumbnail_reference_route(job_id: str, variant_id: str, image: UploadFile) -> dict:
+    job = JOBS.get(job_id)
+    if job is None or job.result is None:
+        raise HTTPException(404, "unknown job")
+    try:
+        upload_thumbnail_reference(job, variant_id, image)
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return job.as_dict()["thumbnail_variants"]
+
+
+@app.put("/api/jobs/{job_id}/thumbnail-variants/{variant_id}/asset-role")
+def thumbnail_asset_role_route(job_id: str, variant_id: str, payload: dict = Body(...)) -> dict:
+    job = JOBS.get(job_id)
+    if job is None or job.result is None:
+        raise HTTPException(404, "unknown job")
+    try:
+        set_thumbnail_asset_role(job, variant_id, str(payload.get("filename", "")), str(payload.get("role", "")))
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return job.as_dict()["thumbnail_variants"]
+
+
+@app.post("/api/jobs/{job_id}/thumbnail-variants/test-result")
+def thumbnail_test_result_route(job_id: str, payload: dict = Body(...)) -> dict:
+    job = JOBS.get(job_id)
+    if job is None or job.result is None:
+        raise HTTPException(404, "unknown job")
+    try:
+        record_thumbnail_test(job, payload)
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return job.as_dict()["thumbnail_variants"]
+
+
 if __name__ == "__main__":
     cli_main()
+
+
+@app.get("/api/jobs/{job_id}/thumbnail-variants/{variant_id}/cutout")
+def thumbnail_cutout_preview(job_id: str, variant_id: str, source_key: str = "frame", original: bool = False):
+    import io
+    from fastapi.responses import Response
+    from youtube_ready.thumbnail_design import source_paths
+    from youtube_ready.thumbnail_assets import corrected_subject
+    from PIL import Image, ImageOps
+    from youtube_ready.web.jobs import _require_variants, _find_variant
+    job = JOBS.get(job_id)
+    if job is None or job.result is None:
+        raise HTTPException(404, "unknown job")
+    try:
+        variant = _find_variant(_require_variants(job), variant_id)
+        path = source_paths(variant).get(source_key)
+        if path is None or not path.is_file() or variant.design is None:
+            raise ValueError("Choose an image from this design.")
+        if original:
+            with Image.open(path) as source:
+                image = ImageOps.exif_transpose(source).convert("RGB")
+        else:
+            image, _ = corrected_subject(path, job.result.output_dir / "thumbnails" / "cutouts", variant.design.cutout_masks.get(path.name))
+        image.thumbnail((1280, 1280))
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        return Response(buffer.getvalue(), media_type="image/png", headers={"Cache-Control": "no-store"})
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/jobs/{job_id}/thumbnail-variants/{variant_id}/cutout")
+def thumbnail_cutout_edit(job_id: str, variant_id: str, payload: dict = Body(...)):
+    from youtube_ready.web.jobs import edit_thumbnail_cutout
+    job = JOBS.get(job_id)
+    if job is None or job.result is None:
+        raise HTTPException(404, "unknown job")
+    try:
+        edit_thumbnail_cutout(job, variant_id, str(payload.get("source_key", "frame")), payload.get("strokes", []), reset=payload.get("reset") is True)
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return job.as_dict()["thumbnail_variants"]

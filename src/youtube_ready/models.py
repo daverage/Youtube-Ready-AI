@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from pydantic import BaseModel, Field, model_validator
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 def _drop_none_fields(data):
@@ -44,6 +46,19 @@ class Chapter(BaseModel):
     start: float
     title: str
 
+    @field_validator("start", mode="before")
+    @classmethod
+    def _parse_clock_time(cls, value):
+        """Models often answer "3:05" / "1:02:30" instead of seconds; accept both."""
+        if isinstance(value, str) and ":" in value:
+            parts = value.strip().split(":")
+            if all(part.strip().replace(".", "", 1).isdigit() for part in parts):
+                seconds = 0.0
+                for part in parts:
+                    seconds = seconds * 60 + float(part)
+                return seconds
+        return value
+
 
 class TitleSuggestion(BaseModel):
     title: str
@@ -81,8 +96,11 @@ class PackagingBrief(BaseModel):
 
 class PublishingMetadata(BaseModel):
     titles: list[TitleSuggestion] = Field(default_factory=list)
+    # Further ranked title candidates (best first), for choosing an alternative.
+    title_options: list[TitleSuggestion] = Field(default_factory=list)
     description: str = ""
     hashtags: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
     chapters: list[Chapter] = Field(default_factory=list)
     language: str | None = None
     source: str = "heuristic"
@@ -101,6 +119,10 @@ class ThumbnailFrame(BaseModel):
     height: int = 0
     sharpness: float = 0.0
     has_face: bool = False
+    face_take_score: float = 0.0
+    # Heuristic evidence, not a claim of verified eye contact.
+    eyes_visible: bool = False
+    has_smile: bool = False
     is_duplicate: bool = False
     negative_space_score: float = 0.0
     source: str = "scene"  # scene | even | chapter | conclusion
@@ -234,6 +256,105 @@ class ThumbnailAdvice(BaseModel):
     highest_value_change: str = ""
 
 
+class ThumbnailRegion(BaseModel):
+    """A bounded rectangle in normalized canvas/source coordinates."""
+
+    x: float = Field(default=0.0, ge=0, le=1)
+    y: float = Field(default=0.0, ge=0, le=1)
+    width: float = Field(default=1.0, gt=0, le=1)
+    height: float = Field(default=1.0, gt=0, le=1)
+
+    @model_validator(mode="after")
+    def _inside_canvas(self):
+        if self.x + self.width > 1.00001 or self.y + self.height > 1.00001:
+            raise ValueError("region must fit inside the image")
+        return self
+
+
+class ImageAdjustments(BaseModel):
+    """Non-destructive image controls; defaults leave pixels unchanged."""
+    brightness: float = Field(default=1, ge=0, le=2)
+    contrast: float = Field(default=1, ge=0, le=2)
+    saturation: float = Field(default=1, ge=0, le=2)
+    warmth: float = Field(default=0, ge=-1, le=1)
+    tint: float = Field(default=0, ge=-1, le=1)
+    sharpness: float = Field(default=1, ge=0, le=3)
+    colorize: str = Field(default="#8055dd", pattern=r"^#[0-9a-fA-F]{6}$")
+    colorize_amount: float = Field(default=0, ge=0, le=1)
+
+
+class ThumbnailLayer(BaseModel):
+    layer_id: str
+    source_key: str  # "frame" or the basename of an uploaded asset; never a path
+    role: str = "product"
+    bounds: ThumbnailRegion = Field(default_factory=ThumbnailRegion)
+    backdrop_bounds: ThumbnailRegion | None = None
+    source_crop: ThumbnailRegion = Field(default_factory=ThumbnailRegion)
+    fit: Literal["contain", "cover"] = "contain"
+    adjustments: ImageAdjustments = Field(default_factory=ImageAdjustments)
+    cutout: bool = True
+    visible: bool = True
+    outline: bool = False
+    # Universal effects, available on every image layer.
+    opacity: float = Field(default=1.0, ge=0, le=1)
+    shadow: bool = False
+    glow: bool = False
+    rotation: float = Field(default=0, ge=-45, le=45)  # degrees, + = counter-clockwise
+    name: str = Field(default="", max_length=40)  # creator's label in the Layers panel
+    locked: bool = False  # locked layers can't be selected or moved on the canvas
+
+
+class ThumbnailDesign(BaseModel):
+    """Executable layout. The order of layers is their back-to-front order."""
+
+    preset: str = "natural"
+    concept: str = "Natural photograph"
+    hypothesis: str = "Let the source photograph communicate the subject."
+    background: str = "#151923"
+    accent: str = "#ffdb45"
+    text_color: str = "#ffffff"
+    text_bounds: ThumbnailRegion = Field(default_factory=lambda: ThumbnailRegion(x=.05, y=.06, width=.42, height=.36))
+    text_font: str = ""
+    text_outline_color: str = Field(default="#07090d", pattern=r"^#[0-9a-fA-F]{6}$")
+    text_outline_width: int | None = Field(default=None, ge=0, le=24)
+    text_panel_color: str = Field(default="#000000", pattern=r"^#[0-9a-fA-F]{6}$")
+    text_accent_first_line: bool | None = None
+    text_line_spacing: float = Field(default=1.18, ge=.8, le=2)
+    text_align: Literal["left", "center", "right"] = "left"
+    text_scale: float = Field(default=1.0, ge=.6, le=1.5)
+    background_mode: Literal["solid", "photo", "blur", "library"] = "photo"
+    # Library background (filename inside the session's thumbnails/backgrounds).
+    background_library: str = Field(default="", max_length=120)
+    library_blur: float = Field(default=0, ge=0, le=40)
+    blur_radius: float = Field(default=18, ge=0, le=40)
+    background_brightness: float = Field(default=.55, ge=.15, le=1)
+    subject_outline: bool = False
+    outline_color: str = "#ffffff"
+    outline_width: int = Field(default=5, ge=1, le=16)
+    glow_color: str = Field(default="", pattern=r"^(#[0-9a-fA-F]{6})?$")  # "" = use the accent
+    layers: list[ThumbnailLayer] = Field(default_factory=list, max_length=8)
+    protected_regions: list[ThumbnailRegion] = Field(default_factory=list, max_length=16)
+    reference_key: str | None = None
+    reference_style: dict = Field(default_factory=dict)
+    text_case: Literal["original", "uppercase"] = "original"
+    text_style: Literal["outline", "panel", "plain", "banner"] = "outline"
+    # Words drawn in the accent colour (case-insensitive, punctuation ignored).
+    # When set, it replaces the "accent the first line" behaviour.
+    text_emphasis: list[str] = Field(default_factory=list, max_length=12)
+    accent_2: str = Field(default="#ff7a00", pattern=r"^#[0-9a-fA-F]{6}$")
+    text_gradient: bool = False   # emphasized words fade accent -> accent_2
+    text_shadow: bool = False
+    text_underline: bool = False  # brush swoosh under the last line
+    text_hierarchy: bool = False  # set-up words small, highlighted punchline big
+    text_rotation: float = Field(default=0, ge=-15, le=15)  # degrees, + = counter-clockwise
+    badge: Literal["", "vs"] = ""  # graphic drawn between layers and headline
+    auto_text_placement: bool = True
+    background_adjustments: ImageAdjustments = Field(default_factory=ImageAdjustments)
+    subject_adjustments: ImageAdjustments = Field(default_factory=ImageAdjustments)
+    cutout_frame: bool = False
+    cutout_masks: dict[str, str] = Field(default_factory=dict)
+
+
 class ThumbnailVariant(BaseModel):
     """One title-thumbnail package: a title, a verified/candidate frame, overlay
     text, and enough layout information to render a deterministic 16:9 image."""
@@ -256,10 +377,12 @@ class ThumbnailVariant(BaseModel):
     visual_rationale: str = ""
     audience_promise: str = ""
     crop: CropBox = Field(default_factory=CropBox)
-    focal_x: float = 0.5
-    focal_y: float = 0.5
+    focal_x: float = Field(default=.5, ge=0, le=1)
+    focal_y: float = Field(default=.5, ge=0, le=1)
     text: TextLayout = Field(default_factory=TextLayout)
     rendered_path: str | None = None
+    visual_layout: str = ""
+    visual_layout_frame: str | None = None
     visual_verified: bool = False
     source: str = "heuristic"
     model: str | None = None
@@ -273,6 +396,10 @@ class ThumbnailVariant(BaseModel):
     source_assets: dict = Field(default_factory=dict)
     edit_prompt: str = ""
     fallback_plan: str = ""
+    design: ThumbnailDesign | None = None
+    design_checks: list[dict] = Field(default_factory=list)
+    history: list[dict] = Field(default_factory=list)
+    text_position_edited: bool = False
 
 
 class ThumbnailVariantPackage(BaseModel):
@@ -285,6 +412,8 @@ class ThumbnailVariantPackage(BaseModel):
     model: str | None = None
     backend: str | None = None
     fallback_reason: str | None = None
+    experiment_mode: Literal["paired", "thumbnail_only"] = "paired"
+    experiment_results: list[dict] = Field(default_factory=list)
 
 
 class BrandingProfile(BaseModel):

@@ -33,6 +33,7 @@ def test_pipeline_writes_complete_package_without_touching_source(tmp_path: Path
         "description.txt",
         "titles.txt",
         "hashtags.txt",
+        "tags.txt",
         "youtube_metadata.json",
         "youtube_package.md",
     }

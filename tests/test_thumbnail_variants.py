@@ -72,6 +72,8 @@ def test_heuristic_variants_include_assistant_assessment_and_plan():
     assert variant.advice is not None
     assert variant.source_assets["frame"] == variant.frame_path
     assert "factual transformation prohibited" in variant.edit_prompt
+    assert variant.title not in variant.edit_prompt
+    assert "Do not add overlay text." in variant.edit_prompt
     assert variant.assessment.highest_value_change
 
 
@@ -1113,3 +1115,40 @@ def test_suggest_overlay_ideas_falls_back_when_model_fails():
     ideas = suggest_overlay_ideas(sample_transcript(), variant, brief=None, model="m", call=broken_call)
     assert ideas
     assert variant.overlay_text not in ideas
+
+
+def test_llm_variants_carry_cleaned_overlay_options():
+    def fake_call(_model, _prompt):
+        return {
+            "variants": [
+                {
+                    "strategy": strategy,
+                    "overlay_text": "Worth It?",
+                    "overlay_options": ["Worth It?", "Under $100", "Under $100", "", "Cheap vs Pro?", "Clear Winner", "Extra"],
+                    "frame_timestamp": 0.0,
+                }
+                for strategy in STRATEGIES
+            ]
+        }
+
+    package = generate_thumbnail_variants(
+        sample_transcript(), sample_frames(), model="local-model", call=fake_call, titles=sample_titles()
+    )
+    for variant in package.variants:
+        assert variant.overlay_text == "Worth It?"
+        # current text, duplicates and blanks dropped; capped at three
+        assert variant.overlay_options == ["Under $100", "Cheap vs Pro?", "Clear Winner"]
+
+
+def test_variant_prompt_requires_overlay_from_main_subject():
+    prompts = []
+
+    def fake_call(_model, prompt):
+        prompts.append(prompt)
+        return {}
+
+    generate_thumbnail_variants(
+        sample_transcript(), sample_frames(), model="local-model", call=fake_call, titles=sample_titles()
+    )
+    assert "NOT watched the video" in prompts[0]
+    assert "Never build it from a passing aside" in prompts[0]

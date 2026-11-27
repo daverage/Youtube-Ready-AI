@@ -51,19 +51,26 @@ def _session_dir(video_path: Path, output_root: str | Path) -> Path:
 
 
 def _render_titles(metadata: PublishingMetadata) -> str:
-    return "\n\n".join(
+    chosen = "\n\n".join(
         f"{index}. {item.title}\n   Why: {item.reason}" for index, item in enumerate(metadata.titles, start=1)
-    ) + "\n"
+    )
+    picked = {item.title for item in metadata.titles}
+    others = [item for item in metadata.title_options if item.title not in picked]
+    if others:
+        chosen += "\n\nMore options (ranked):\n" + "\n".join(f"- {item.title}" for item in others)
+    return chosen + "\n"
 
 
 def _render_package(metadata: PublishingMetadata, chapters_text: str, thumbnails_text: str | None = None) -> str:
     titles = "\n".join(f"{index}. {item.title}" for index, item in enumerate(metadata.titles, start=1))
     chapter_block = chapters_text.strip() or metadata.chapters_note or "No valid chapter list generated."
     hashtags = " ".join(metadata.hashtags) or "No hashtags generated."
+    tags = ", ".join(metadata.tags) or "No tags generated."
     package = (
         "# YouTube publishing package\n\n## Suggested titles\n\n"
         f"{titles}\n\n## Description\n\n{metadata.description}\n\n"
         f"## Hashtags\n\n{hashtags}\n\n"
+        f"## Tags\n\n{tags}\n\n"
         f"## Chapters\n\n{chapter_block}\n"
     )
     if thumbnails_text:
@@ -113,7 +120,7 @@ def run_pipeline(
     progress("Writing complete transcript and YouTube caption files")
     write_transcript_outputs(output_dir, transcript)
 
-    progress("Analysing the video and generating titles, description, hashtags, and chapters")
+    progress("Analysing the video and generating titles, description, hashtags, tags, and chapters")
     branding = load_branding_profile()
     metadata = generate_metadata(
         transcript,
@@ -132,6 +139,8 @@ def run_pipeline(
     (output_dir / "description.txt").write_text(description + "\n", encoding="utf-8")
     (output_dir / "titles.txt").write_text(_render_titles(metadata), encoding="utf-8")
     (output_dir / "hashtags.txt").write_text((" ".join(metadata.hashtags) or "") + "\n", encoding="utf-8")
+    # Comma-separated so it pastes straight into YouTube Studio's Tags box.
+    (output_dir / "tags.txt").write_text((", ".join(metadata.tags) or "") + "\n", encoding="utf-8")
     (output_dir / "youtube_metadata.json").write_text(metadata.model_dump_json(indent=2), encoding="utf-8")
 
     thumbnail_package = None

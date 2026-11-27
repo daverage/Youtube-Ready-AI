@@ -339,7 +339,11 @@ def _draw_logo(image, branding: BrandingProfile | None) -> None:
             ratio = target_h / max(logo.height, 1)
             logo = logo.resize((max(int(logo.width * ratio), 1), target_h))
             margin = int(RENDER_WIDTH * 0.03)
-            image.paste(logo, (RENDER_WIDTH - logo.width - margin, margin), logo)
+            position = (RENDER_WIDTH - logo.width - margin, margin)
+            if image.mode == "RGBA":
+                image.alpha_composite(logo, position)
+            else:
+                image.paste(logo, position, logo)
     except Exception:  # noqa: BLE001
         return
 
@@ -374,6 +378,10 @@ def render_variant(
     from youtube_ready.branding import resolve_font_path
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    if variant.design is not None:
+        from youtube_ready.thumbnail_design import render_design
+
+        return render_design(variant, output_path, branding)
     placeholder_color = _hex_to_rgb(branding.primary_color if branding else "", (32, 34, 40))
     backdrop_color = (0, 0, 0)
     font_path = resolve_font_path(branding)

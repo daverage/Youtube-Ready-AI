@@ -2,12 +2,22 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from importlib.util import find_spec
 from collections.abc import Callable
 
 from pydantic import BaseModel, Field, ValidationError
 
-from youtube_ready.chapters import fallback_chapters, normalize_chapters
+from youtube_ready.chapters import (
+    MIN_CHAPTER_COUNT,
+    MIN_CHAPTER_SECONDS,
+    chapter_count_range,
+    fallback_chapters,
+    format_chapter_time,
+    max_chapter_gap,
+    normalize_chapters,
+)
+from youtube_ready.keywords import FILLER_WORDS, STOPWORDS
 from youtube_ready.models import Chapter, PackagingBrief, PublishingMetadata, TitleSuggestion, Transcript
 
 MAX_SOURCE_CHARS = 48_000
@@ -15,6 +25,11 @@ SUMMARY_CHUNK_CHARS = 18_000
 PREFERRED_TITLE_MAX = 70
 YOUTUBE_TITLE_MAX = 100
 MAX_HASHTAGS = 8
+# YouTube's tag box allows 500 characters in total, counting the commas between
+# tags and the quotes it adds around any multi-word tag.
+YOUTUBE_TAGS_MAX_CHARS = 500
+MAX_TAG_CHARS = 100
+MIN_MODEL_TAGS = 10
 
 _MLX_MODEL_CACHE: dict[str, tuple] = {}
 _MLX_VLM_MODEL_RE = re.compile(r"gemma|llava|bakllava|vision|vlm|qwen.*vl|moondream|minicpm", re.IGNORECASE)
@@ -24,6 +39,10 @@ class LLMMetadata(BaseModel):
     titles: list[TitleSuggestion] = Field(default_factory=list)
     description: str = ""
     hashtags: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+
+
+class LLMChapters(BaseModel):
     chapters: list[Chapter] = Field(default_factory=list)
 
 
@@ -293,6 +312,11 @@ def _prompt(
     channel_name: str | None = None,
 ) -> str:
     brief_json = (brief or PackagingBrief()).model_dump_json(indent=2)
+    channel_tag_rule = (
+        f"\n- Include the channel name as one tag: {channel_name.strip()}."
+        if channel_name and channel_name.strip()
+        else ""
+    )
     channel_hashtag_rule = (
         f"\n- Include one hashtag for the channel itself, derived from this channel name: {channel_name}."
         if channel_name and channel_name.strip()
@@ -305,7 +329,7 @@ The transcript/source below is the factual source of truth. The packaging brief 
 Return exactly one valid JSON object and nothing else. Do not include markdown, reasoning or commentary.
 
 SCHEMA
-{{"titles":[{{"title":"...","reason":"..."}},{{"title":"...","reason":"..."}},{{"title":"...","reason":"..."}}],"description":"...","hashtags":["..."],"chapters":[{{"start":0,"title":"Introduction"}}]}}
+{{"titles":[{{"title":"...","reason":"..."}},{{"title":"...","reason":"..."}},{{"title":"...","reason":"..."}}],"description":"...","hashtags":["..."],"tags":["..."]}}
 
 TITLE STRATEGY
 Return exactly three meaningfully different title hypotheses:
@@ -342,21 +366,16 @@ HASHTAG RULES
 - Each must start with # and contain no spaces or punctuation besides underscores.
 - Do not repeat equivalent tags.{channel_hashtag_rule}
 
-CHAPTER HARD REQUIREMENTS
-- The first chapter must start at exactly 0 seconds.
-- Provide at least 3 chapters when the video duration and real topic transitions support them.
-- Sort chapters by ascending numeric start time.
-- Every chapter must last at least 10 seconds.
-- The final chapter must begin at least 10 seconds before the video ends.
-- Choose timestamps only where the source shows a genuine topic or section transition.
-- Do not invent, approximate, or evenly distribute timestamps merely to create chapters.
-
-CHAPTER TITLE STYLE
-- Use short, self-contained topic labels in Title Case, normally 2-6 words.
-- Describe WHAT the section is about rather than quoting the transcript.
-- Do not start mid-thought or with filler words.
-- Prefer useful labels over clever marketing copy.
-- Prefer 4-10 chapters for longer videos and fewer for short videos.
+TAG RULES (YouTube Studio "Tags" field - separate from hashtags, never shown to viewers)
+- Return 15-25 search tags that help YouTube understand and surface this video in search and suggested results.
+- Tags are plain keyword phrases: no # symbol, no commas, lowercase is fine, 1-5 words each.
+- Start with the most important: the exact primary keyword phrase a viewer would search for this video (usually close to the search-led title subject).
+- Then include long-tail variations of how viewers would phrase a search for this content (use the packaging brief's search_phrases and questions_answered when present), e.g. "how to ...", "... review", "... vs ...", "... tutorial", "best ... for ..." only where they genuinely match the video.
+- Include every specific named product, brand, model, person, place or entity actually mentioned in the source.
+- Include a few broader category/niche tags for the wider topic area.
+- Include common alternative names, abbreviations or synonyms for the main subject when real.
+- Never include misleading or unrelated tags, competitor names that are not discussed, deliberate misspellings, or trending terms unrelated to the video.
+- Do not repeat equivalent tags. Keep the full list under {YOUTUBE_TAGS_MAX_CHARS} characters in total.{channel_tag_rule}
 
 VIDEO CONTEXT
 Video duration: {duration:.1f} seconds.
@@ -368,6 +387,67 @@ PACKAGING BRIEF
 
 SOURCE
 {source}"""
+
+
+def _chapters_prompt(source: str, duration: float, context: str | None, brief: PackagingBrief | None) -> str:
+    low, high = chapter_count_range(duration)
+    subjects = ", ".join((brief.primary_subjects if brief else []) or []) or "(none identified)"
+    return f"""You are writing the chapter list (timestamps) for a YouTube video description.
+
+The transcript/source below is the factual source of truth. Each line starts with [start-end] times in seconds.
+
+Return exactly one valid JSON object and nothing else:
+{{"chapters":[{{"start":0,"title":"Introduction"}},{{"start":95,"title":"..."}}]}}
+
+TIMESTAMPS
+- "start" is a number of seconds, copied from the transcript line where that section begins.
+- The first chapter starts at 0. Sort by start time.
+- Aim for {low}-{high} chapters for this {format_chapter_time(duration)} video, placed wherever the video genuinely moves to a new topic, step, product, test or segment.
+- Cover the whole video: the final chapter should usually begin well into the last part of it, and no chapter should run longer than about {format_chapter_time(max_chapter_gap(duration))} unless the video truly stays on one topic.
+- Every chapter must last at least {MIN_CHAPTER_SECONDS:.0f} seconds and the last one must start at least {MIN_CHAPTER_SECONDS:.0f} seconds before the end.
+
+TITLES
+Write each title like a heading in a table of contents: it names what that section is about, it is not something the presenter said.
+- 2-6 words, Title Case, usually a noun phrase or "-ing" phrase: "Noise Gate Setup", "Wireless vs Wired Tone Test", "Recording Direct", "Battery Life and Charging", "Final Verdict".
+- Name the actual subjects, products, steps or questions in that section; use the specific names from the source.
+- Never copy or lightly rephrase a spoken sentence. Never start with I, You, We, So, And, Now, Okay, Here or It's, and never use first or second person.
+- No trailing punctuation, emoji, numbering or timestamps inside titles. Every title must be different.
+- Bad -> good: "So Now I Want to Turn Off" -> "Bypassing the Effects"; "You Can See Straight Away" -> "First Impressions"; "Hello and Welcome to Another" -> "Introduction"; "When I'm Playing Live, If I'm" -> "Using It Live".
+
+VIDEO CONTEXT
+Creator context: {context or '(none supplied)'}
+Main subjects: {subjects}
+
+SOURCE
+{source}"""
+
+
+def generate_chapters(
+    transcript: Transcript,
+    *,
+    model: str | None,
+    context: str | None = None,
+    brief: PackagingBrief | None = None,
+    backend: str = "ollama",
+    call: Callable[[str, str], dict] | None = None,
+    source: str | None = None,
+) -> list[Chapter]:
+    """Chapters get their own model call: folded into the big metadata JSON, they
+    come last and smaller models often drop them entirely. Any failure falls back
+    to keyword-titled chapters rather than losing the rest of the metadata."""
+    if transcript.duration < MIN_CHAPTER_COUNT * MIN_CHAPTER_SECONDS:
+        return []
+    if not model:
+        return fallback_chapters(transcript)
+    call = call or _backend_call(backend)
+    source = source or _timed_transcript(transcript)
+    try:
+        if len(source) > MAX_SOURCE_CHARS:
+            source = _summarize_long_transcript(source, model, call)
+        proposed = LLMChapters.model_validate(call(model, _chapters_prompt(source, transcript.duration, context, brief)))
+    except (Exception, ValidationError):
+        return fallback_chapters(transcript)
+    return normalize_chapters(proposed.chapters, transcript)
 
 
 def _title_seed(transcript: Transcript) -> str:
@@ -383,23 +463,46 @@ def _title_seed(transcript: Transcript) -> str:
     return " ".join(words).strip(" ,.-") or "Untitled Video"
 
 
-_STOPWORDS = {
-    "the", "a", "an", "and", "or", "but", "to", "of", "in", "on", "for", "with", "is", "are",
-    "this", "that", "it", "you", "your", "we", "i", "so", "as", "at", "be", "by", "from", "my",
-    "how", "what", "why", "when", "into", "about", "our", "us", "will", "can", "just", "now",
-}
-
-
 def _hashtag_seed(transcript: Transcript) -> list[str]:
     text = " ".join(segment.text for segment in transcript.segments[:16])
     words = re.findall(r"[A-Za-z][A-Za-z0-9']*", text)
     seen: dict[str, None] = {}
     for word in words:
         cleaned = word.strip("'").lower()
-        if len(cleaned) < 4 or cleaned in _STOPWORDS or not cleaned.isalpha():
+        if len(cleaned) < 4 or cleaned in STOPWORDS or not cleaned.isalpha():
             continue
         seen.setdefault(cleaned, None)
     return [f"#{word.capitalize()}" for word in list(seen)[: MAX_HASHTAGS - 1]]
+
+
+def _tag_seed(transcript: Transcript, brief: PackagingBrief | None = None) -> list[str]:
+    """Keyword-frequency tags for when no model is available: the opening subject
+    phrase, then the transcript's most repeated two-word phrases and words."""
+    candidates: list[str] = []
+    if brief:
+        candidates.extend(brief.primary_subjects)
+        candidates.extend(brief.search_phrases)
+    seed = _title_seed(transcript)
+    # The opening line is only a useful tag when it's short enough to be a subject.
+    if len(seed.split()) <= 4:
+        candidates.append(seed)
+
+    words = [
+        word.strip("'").lower()
+        for segment in transcript.segments
+        for word in re.findall(r"[A-Za-z][A-Za-z0-9']*", segment.text)
+    ]
+    words = [word.replace("'", "") for word in words]
+    keywords = [word for word in words if len(word) >= 4 and word not in FILLER_WORDS and word.isalpha()]
+    word_counts = Counter(keywords)
+    bigram_counts = Counter(
+        f"{first} {second}"
+        for first, second in zip(words, words[1:])
+        if first in word_counts and second in word_counts and first != second
+    )
+    candidates.extend(phrase for phrase, count in bigram_counts.most_common(8) if count >= 2)
+    candidates.extend(word for word, _count in word_counts.most_common(15))
+    return candidates
 
 
 def _trim_title(title: str, max_chars: int = YOUTUBE_TITLE_MAX) -> str:
@@ -413,18 +516,20 @@ def _trim_title(title: str, max_chars: int = YOUTUBE_TITLE_MAX) -> str:
 def heuristic_metadata(
     transcript: Transcript, reason: str | None = None, *, channel_name: str | None = None
 ) -> PublishingMetadata:
+    from youtube_ready.titles import generate_titles
+
     seed = _trim_title(_title_seed(transcript), PREFERRED_TITLE_MAX)
     opener = " ".join(segment.text.strip() for segment in transcript.segments[:4]).strip()
     description = opener[:600].rsplit(" ", 1)[0] if len(opener) > 600 else opener
-    titles = [
-        TitleSuggestion(title=seed, reason="Search-led: uses the clearest supported opening subject."),
-        TitleSuggestion(title=_trim_title(f"{seed}: What Matters Most", PREFERRED_TITLE_MAX), reason="Browse-led: adds a restrained curiosity gap without inventing a claim."),
-        TitleSuggestion(title=_trim_title(f"A Practical Look at {seed}", PREFERRED_TITLE_MAX), reason="Outcome-led: frames the supported topic around practical viewer value."),
-    ]
+    # No model: titles come from facts the transcript states (prices, periods,
+    # comparisons, verdicts), scored and chosen per viewer motivation.
+    titles, ranked = generate_titles(transcript, seed=seed)
     return PublishingMetadata(
         titles=titles,
+        title_options=[TitleSuggestion(title=c.title, reason=f"{c.strategy}: {', '.join(c.notes[:2])}") for c in ranked[:9]],
         description=description or "A clear walkthrough of the topic covered in this video.",
         hashtags=_with_channel_hashtag(_hashtag_seed(transcript), channel_name),
+        tags=_normalize_tags(_tag_seed(transcript), channel_name=channel_name),
         chapters=fallback_chapters(transcript),
         language=transcript.language,
         source="fallback" if reason else "heuristic",
@@ -449,6 +554,41 @@ def _normalize_hashtags(raw: list[str], *, max_tags: int = MAX_HASHTAGS) -> list
         tags.append(f"#{cleaned}")
         if len(tags) == max_tags:
             break
+    return tags
+
+
+_TAG_CLEAN_RE = re.compile(r"[<>,#\"]")
+
+
+def _tags_length(tags: list[str]) -> int:
+    """Character count as YouTube measures it: commas between tags, plus quotes
+    around any tag containing a space."""
+    return sum(len(tag) + (2 if " " in tag else 0) for tag in tags) + max(len(tags) - 1, 0)
+
+
+def _normalize_tags(
+    raw: list[str], *, channel_name: str | None = None, max_chars: int = YOUTUBE_TAGS_MAX_CHARS
+) -> list[str]:
+    """Clean model/heuristic tags into YouTube Studio's format, dropping duplicates
+    and anything that would push the list past YouTube's total length limit. The
+    channel name is always kept, since it's what ties uploads together in search."""
+    channel = " ".join(_TAG_CLEAN_RE.sub(" ", channel_name or "").split())
+    tags: list[str] = [channel] if channel else []
+    seen: set[str] = {channel.lower()} if channel else set()
+    for item in raw:
+        cleaned = " ".join(_TAG_CLEAN_RE.sub(" ", str(item)).split())
+        if not cleaned or len(cleaned) > MAX_TAG_CHARS:
+            continue
+        key = cleaned.lower()
+        if key in seen:
+            continue
+        if _tags_length(tags + [cleaned]) > max_chars:
+            continue
+        seen.add(key)
+        tags.append(cleaned)
+    # Channel tag goes last so the most relevant topic tags lead the list.
+    if channel:
+        tags = tags[1:] + [channel]
     return tags
 
 
@@ -499,19 +639,38 @@ def generate_metadata(
             generated = LLMMetadata.model_validate(
                 call(model, _prompt(source, transcript.duration, context, brief, channel_name))
             )
-            titles = [
+            from youtube_ready.titles import generate_titles
+
+            first_pass = [
                 TitleSuggestion(title=_trim_title(item.title), reason=item.reason.strip())
                 for item in generated.titles[:3]
                 if item.title.strip()
             ]
+            # A dedicated title pass: more candidates grounded in transcript facts,
+            # scored and picked per motivation; the first-pass titles compete too.
+            titles, ranked = generate_titles(
+                transcript, brief=brief, model=model, call=call, source=source, extra=first_pass,
+                seed=_trim_title(_title_seed(transcript), PREFERRED_TITLE_MAX),
+            )
+            title_options = [TitleSuggestion(title=c.title, reason=f"{c.strategy}: {', '.join(c.notes[:2])}") for c in ranked[:9]]
             if len(titles) < 2 or not generated.description.strip():
                 raise ValueError("metadata model returned too little usable content")
             hashtags = _with_channel_hashtag(_normalize_hashtags(generated.hashtags), channel_name)
+            # A model that forgets tags (or returns very few) shouldn't sink the whole
+            # package: top up from the brief's search phrases and transcript keywords.
+            raw_tags = list(generated.tags)
+            if len(raw_tags) < MIN_MODEL_TAGS:
+                raw_tags += _tag_seed(transcript, brief)
+            tags = _normalize_tags(raw_tags, channel_name=channel_name)
             metadata = PublishingMetadata(
                 titles=titles,
+                title_options=title_options,
                 description=generated.description.strip(),
                 hashtags=hashtags,
-                chapters=normalize_chapters(generated.chapters, transcript),
+                tags=tags,
+                chapters=generate_chapters(
+                    transcript, model=model, context=context, brief=brief, call=call, source=source
+                ),
                 language=transcript.language,
                 source="llm",
                 model=model,

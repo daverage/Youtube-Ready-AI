@@ -23,6 +23,7 @@ from youtube_ready.models import (
     ThumbnailDiagnosticScores,
     ThumbnailVariant,
     ThumbnailVariantPackage,
+    TextLayout,
     TitleSuggestion,
     Transcript,
     UploadedThumbnailAsset,
@@ -97,7 +98,7 @@ def extract_candidate_frames(
     Falls back to spaced samples alone if too few scene changes are found (e.g.
     a mostly-static video), and returns [] gracefully if ffmpeg isn't on PATH.
     """
-    if not _ffmpeg_available():
+    if max_frames <= 0 or not _ffmpeg_available():
         return []
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -131,7 +132,11 @@ def extract_candidate_frames(
             frame.source = "conclusion"
         frames = _merge_frame_lists(frames, conclusion_frames)
 
-    frames = sorted(frames, key=lambda f: f.timestamp)[:max_frames]
+    # Keep coverage of the ending when the merged budgets exceed the cap.
+    frames = sorted(frames, key=lambda f: f.timestamp)
+    if len(frames) > max_frames > 0:
+        frames = [frames[round(i * (len(frames) - 1) / max(max_frames - 1, 1))] for i in range(max_frames)]
+    frames = _refine_presenter_frames(video_path, frames, output_dir)
     _attach_dimensions_and_previews(frames, output_dir)
     return _flag_duplicates(frames)
 
@@ -259,9 +264,8 @@ def _flag_duplicates(frames: list[ThumbnailFrame], threshold: int = 6) -> list[T
     for frame, digest in hashes:
         if digest is None:
             continue
-        if any(_hamming(digest, existing) <= threshold for existing in kept_hashes):
-            frame.is_duplicate = True
-        else:
+        frame.is_duplicate = any(_hamming(digest, existing) <= threshold for existing in kept_hashes)
+        if not frame.is_duplicate:
             kept_hashes.append(digest)
     return frames
 
@@ -284,12 +288,7 @@ def _score_frames(frames: list[ThumbnailFrame]) -> list[ThumbnailFrame]:
     except Exception:  # noqa: BLE001
         return frames
 
-    global _FACE_CASCADE
-    if _FACE_CASCADE is None:
-        try:
-            _FACE_CASCADE = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-        except Exception:  # noqa: BLE001
-            _FACE_CASCADE = False
+    _load_face_cascades(cv2)
 
     scored = []
     for frame in frames:
@@ -300,14 +299,15 @@ def _score_frames(frames: list[ThumbnailFrame]) -> list[ThumbnailFrame]:
                 continue
             gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
             sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-            has_face = False
-            if _FACE_CASCADE:
-                faces = _FACE_CASCADE.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(40, 40))
-                has_face = len(faces) > 0
+            take = _face_take_features(cv2, gray)
             negative_space_score = _negative_space_score(gray)
             scored.append(
                 frame.model_copy(
-                    update={"sharpness": sharpness, "has_face": has_face, "negative_space_score": negative_space_score}
+                    update={"sharpness": sharpness, "has_face": take is not None,
+                            "face_take_score": take[0] if take else 0.0,
+                            "eyes_visible": take[1] if take else False,
+                            "has_smile": take[2] if take else False,
+                            "negative_space_score": negative_space_score}
                 )
             )
         except Exception:  # noqa: BLE001
@@ -341,28 +341,37 @@ def select_top_frames(
     A face is a useful signal, not an automatic winner: product, screen, food, craft,
     vehicle and demonstration videos often need the object/result more than a face.
     """
+    if count <= 0:
+        return []
     scored = _score_frames(frames)
-    usable = [f for f in scored if not f.is_duplicate]
-    non_blurry = [f for f in usable if f.sharpness == 0.0 or f.sharpness >= _BLUR_SHARPNESS_MIN]
+    non_blurry = [f for f in scored if f.sharpness == 0.0 or f.sharpness >= _BLUR_SHARPNESS_MIN]
     if non_blurry:
-        usable = non_blurry
+        scored = non_blurry
+    # Compare expressions BEFORE suppressing visually similar frames. A static
+    # talking-head shot can hash identically while the presenter blinks/smiles.
+    ranked = sorted(scored, key=_frame_rank, reverse=True)
+    candidates = [f.model_copy(update={"is_duplicate": False}) if f.has_face else f.model_copy() for f in ranked]
+    usable = [f for f in _flag_duplicates(candidates) if not f.is_duplicate]
     if not usable:
         usable = scored
 
-    def rank(frame: ThumbnailFrame) -> float:
-        sharpness_score = math.log1p(max(frame.sharpness, 0.0)) * 100.0
-        face_bonus = 220.0 if frame.has_face else 0.0
-        space_bonus = frame.negative_space_score * 60.0
-        return sharpness_score + face_bonus + space_bonus
-
     chosen: list[ThumbnailFrame] = []
-    for frame in sorted(usable, key=rank, reverse=True):
+    for frame in sorted(usable, key=_frame_rank, reverse=True):
         if any(abs(frame.timestamp - picked.timestamp) < min_gap_seconds for picked in chosen):
             continue
         chosen.append(frame)
         if len(chosen) == count:
             break
     return sorted(chosen, key=lambda frame: frame.timestamp)
+
+
+def _frame_rank(frame: ThumbnailFrame) -> float:
+    return (
+        math.log1p(max(frame.sharpness, 0.0)) * 100.0
+        + (220.0 if frame.has_face else 0.0)
+        + min(frame.face_take_score, 300.0) * 2.0
+        + frame.negative_space_score * 60.0
+    )
 
 
 def _load_face_cascades(cv2) -> None:
@@ -384,7 +393,7 @@ def _load_face_cascades(cv2) -> None:
             _SMILE_CASCADE = False
 
 
-def _face_take_score(cv2, gray) -> float | None:
+def _face_take_features(cv2, gray) -> tuple[float, bool, bool] | None:
     """Score how strong a "take" this frame is for an on-camera shot: a bigger,
     sharper face with both eyes detected (facing the camera, not a profile or
     looking away) and a detected smile (open, engaged expression) scores
@@ -403,24 +412,50 @@ def _face_take_score(cv2, gray) -> float | None:
         eyes = _EYE_CASCADE.detectMultiScale(
             face_gray, scaleFactor=1.1, minNeighbors=6, minSize=(max(int(w * 0.12), 8), max(int(h * 0.12), 8))
         )
-        eyes_detected = min(len(eyes), 2)
+        # Restrict eyes to the upper face and require a plausible separated pair;
+        # two overlapping detections of one eye must not count as camera-facing.
+        centers = [(ex + ew / 2, ey + eh / 2) for ex, ey, ew, eh in eyes
+                   if ey + eh / 2 < h * 0.6]
+        pair = any(abs(ax - bx) >= w * 0.2 and abs(ay - by) <= h * 0.18
+                   for ax, ay in centers for bx, by in centers)
+        eyes_detected = 2 if pair else min(len(centers), 1)
 
     has_smile = False
     if _SMILE_CASCADE:
         smiles = _SMILE_CASCADE.detectMultiScale(
             face_gray, scaleFactor=1.7, minNeighbors=18, minSize=(max(int(w * 0.25), 8), max(int(h * 0.15), 8))
         )
-        has_smile = len(smiles) > 0
+        has_smile = any(sy + sh / 2 > h * 0.5 for sx, sy, sw, sh in smiles)
 
     face_area_ratio = (w * h) / max(gray.shape[0] * gray.shape[1], 1)
     face_sharpness = float(cv2.Laplacian(face_gray, cv2.CV_64F).var())
 
-    return (
+    score = (
         eyes_detected * 40.0  # both eyes visible ~ facing the camera, not a profile/looking away
         + (30.0 if has_smile else 0.0)  # a detected smile as a rough "engaged expression" proxy
         + min(face_area_ratio, 0.35) * 200.0  # a bigger, more prominent face
         + math.log1p(max(face_sharpness, 0.0)) * 15.0  # in-focus face specifically, not just the whole frame
     )
+    return score, eyes_detected == 2, has_smile
+
+
+def _face_take_score(cv2, gray) -> float | None:
+    features = _face_take_features(cv2, gray)
+    return features[0] if features else None
+
+
+def _refine_presenter_frames(video_path: Path, frames: list[ThumbnailFrame], output_dir: Path) -> list[ThumbnailFrame]:
+    """Bounded local search for a better expression around four strong shots."""
+    scored = _score_frames(frames)
+    presenters = select_top_frames([f for f in scored if f.has_face], count=4)
+    replacements = {}
+    for frame in presenters:
+        try:
+            better = find_better_take(video_path, frame.path, frame.timestamp, output_dir)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            continue
+        replacements[frame.path] = better
+    return [replacements.get(frame.path, frame) for frame in scored]
 
 
 def _extract_burst_frames(
@@ -463,7 +498,7 @@ def find_better_take(
     a stronger on-camera "take": both eyes visible (facing the camera), a
     detected smile, a bigger/sharper face. Local and deterministic — no
     internet, no generative model, just re-scoring nearby real frames from the
-    source video with the same face heuristics `select_top_frames` already
+    source video with the same face heuristics `select_top_frames`
     uses. Raises ValueError with a specific reason whenever it can't help
     (no ffmpeg, no OpenCV, no face in the current frame, or nothing nearby
     scores meaningfully better) rather than silently doing nothing."""
@@ -505,6 +540,48 @@ def find_better_take(
 
     _attach_dimensions_and_previews([best], Path(output_dir))
     return best
+
+
+NEARBY_SCAN_WINDOW_SECONDS = 2.0
+NEARBY_SCAN_FPS = 4
+
+
+def scan_nearby_frames(
+    video_path: str | Path,
+    center: float,
+    output_dir: Path,
+    *,
+    window: float = NEARBY_SCAN_WINDOW_SECONDS,
+    fps: float = NEARBY_SCAN_FPS,
+) -> list[ThumbnailFrame]:
+    """Every frame (at `fps`) from `window` seconds before to after `center`,
+    scored with the same local heuristics as the main frame picker, so the
+    creator can see and choose the best moment themselves. Unlike
+    `find_better_take` it works without a face (sharpness still ranks) and never
+    swaps the picture on its own. Raises ValueError when ffmpeg is missing."""
+    if not _ffmpeg_available():
+        raise ValueError("ffmpeg is not available on PATH")
+    frames = _extract_burst_frames(Path(video_path), center, window, fps, Path(output_dir) / "burst",
+                                   prefix=f"near{uuid.uuid4().hex[:6]}")
+    if not frames:
+        raise ValueError("could not read any frames around this moment")
+    for frame in frames:
+        frame.source = "nearby"
+    frames = _score_frames(frames)
+    _attach_dimensions_and_previews(frames, Path(output_dir))
+    return sorted(frames, key=lambda frame: frame.timestamp)
+
+
+def nearby_frame_score(frame: ThumbnailFrame, sharpest: float, best_face: float = 0.0) -> float:
+    """0-1 ranking relative to the other scanned frames: the on-camera take
+    (face size/eyes/smile) dominates when there is a face, sharpness breaks
+    ties and decides alone when there is none."""
+    sharp = frame.sharpness / sharpest if sharpest else 0
+    if not frame.has_face:
+        return round(.4 * sharp, 3)
+    face = frame.face_take_score / best_face if best_face else 0
+    bonus = (.5 if frame.eyes_visible else 0) + (.5 if frame.has_smile else 0)
+    return round(.45 * face + .2 * bonus + .35 * sharp, 3)
 
 
 def _title_seed(transcript: Transcript) -> str:
@@ -583,7 +660,9 @@ def _frame_contexts(transcript: Transcript, frames: list[ThumbnailFrame]) -> str
     if not frames:
         return "(no candidate frames available)"
     return "\n".join(
-        f"- {frame.timestamp:.1f}s | nearby transcript: {_context_near_timestamp(transcript, frame.timestamp)}"
+        f"- {frame.timestamp:.1f}s | face={frame.has_face}, two_eyes={frame.eyes_visible}, "
+        f"smile={frame.has_smile}, sharpness={frame.sharpness:.1f}, "
+        f"text_space={frame.negative_space_score:.2f} | nearby transcript: {_context_near_timestamp(transcript, frame.timestamp)}"
         for frame in frames
     )
 
@@ -743,6 +822,8 @@ STYLE_INTENTS = ("clear", "balanced", "bold")
 ASSET_ROLES = (
     "person",
     "product",
+    "detail",
+    "demo",
     "before",
     "after",
     "result",
@@ -768,21 +849,33 @@ def _heuristic_variant(
     index: int,
     titles: list[TitleSuggestion],
     frames: list[ThumbnailFrame],
+    transcript: Transcript,
     brief: PackagingBrief | None,
     style_intent: str,
 ) -> ThumbnailVariant:
     title = titles[index].title if index < len(titles) else ""
-    frame = frames[index] if index < len(frames) else (frames[0] if frames else None)
     subject = (brief.core_topic if brief else "") or _safe_overlay(title, max_words=6, max_chars=60) or "This Video"
+    evidence = (brief.result_or_conclusion if brief and strategy == "outcome" else subject) or subject
+    keywords = set(re.findall(r"[a-z0-9]+", f"{title} {evidence}".lower())) - {
+        "the", "a", "an", "to", "of", "and", "in", "is", "it", "my", "this", "how", "i", "for", "with",
+    }
+
+    def relevance(frame: ThumbnailFrame) -> float:
+        words = set(re.findall(r"[a-z0-9]+", _context_near_timestamp(transcript, frame.timestamp).lower()))
+        return len(keywords & words) / max(len(keywords), 1) * 3 + _frame_rank(frame) / 1000
+
+    frame = max(frames, key=relevance) if frames else None
     overlays = {
         "search": "",
-        "browse": "What Happens Next",
-        "outcome": "The Result",
+        "browse": _safe_overlay(subject),
+        "outcome": _safe_overlay(brief.result_or_conclusion) if brief else "",
     }
+    if overlays[strategy].lower() in title.lower():
+        overlays[strategy] = ""
     rationales = {
         "search": f"Clear, literal shot of {subject} so a searching viewer instantly recognises the subject.",
-        "browse": "A visually intriguing moment that creates honest curiosity without spoiling the payoff.",
-        "outcome": "A shot of the result or conclusion, supporting the outcome-led title.",
+        "browse": f"Prioritise a relevant shot of {subject}; let the title supply the question and keep the picture uncluttered.",
+        "outcome": f"Choose a frame near the discussion of {evidence}; confirm the visible result before publishing.",
     }
     return ThumbnailVariant(
         variant_id=_new_variant_id(),
@@ -1121,12 +1214,14 @@ def _edit_prompt(variant: ThumbnailVariant, plan: ThumbnailCompositionPlan, brie
     ]
     if brief and brief.must_not_imply:
         guardrails.append("Must not imply: " + "; ".join(brief.must_not_imply))
+    overlay = (f"Use only this new overlay text: {variant.overlay_text!r} at {plan.text_position} using {plan.text_treatment}. "
+               if variant.overlay_text.strip() else "Do not add overlay text. ")
     return (
-        f"Create a truthful 16:9 YouTube thumbnail for the title: {variant.title!r}. "
+        "Create a truthful 16:9 YouTube thumbnail using the supplied imagery. "
         f"Style intent: {variant.style_intent}. Layout: {plan.layout}. "
         f"Visual anchor: {plan.visual_anchor or 'selected video frame'}. Secondary anchor: {plan.secondary_anchor or 'none'}. "
         f"Crop: {plan.crop_instruction}. Background: {plan.background_treatment}. "
-        f"Overlay text: {variant.overlay_text!r} at {plan.text_position} using {plan.text_treatment}. "
+        f"{overlay}"
         f"Suppress: {', '.join(plan.remove_or_suppress) or 'none'}. "
         + " ".join(guardrails)
     )
@@ -1138,7 +1233,7 @@ def _vision_asset_paths(variant: ThumbnailVariant, limit: int = 4) -> list[str]:
         paths.append(variant.frame_path)
     assets = variant.source_assets.get("uploaded_assets", []) if isinstance(variant.source_assets, dict) else []
     for asset in assets:
-        if not isinstance(asset, dict):
+        if not isinstance(asset, dict) or asset.get("role") == "reference":
             continue
         path = str(asset.get("path") or "")
         if path and Path(path).is_file() and path not in paths:
@@ -1159,9 +1254,14 @@ SCHEMA
 {{"assessment":{{"frame_quality":"good|medium|poor","subject_clarity":"good|medium|poor","product_visibility":"good|medium|poor","person_visibility":"good|medium|poor","background_clutter":"good|medium|poor","negative_space":"good|medium|poor","text_readability_potential":"good|medium|poor","cutout_potential":"good|medium|poor","strengths":["..."],"weaknesses":["..."],"missing_assets":["..."],"recommended_uploads":[{{"type":"product_cutout","priority":"high|medium|low","reason":"..."}}],"highest_value_change":"...","scores":{{"subject_clarity":0.0,"visual_hierarchy":0.0,"product_prominence":0.0,"human_prominence":0.0,"background_clutter":0.0,"text_readability":0.0,"negative_space":0.0,"mobile_legibility":0.0,"authenticity":1.0,"curiosity_or_value":0.0,"thumbnail_potential":0.0}}}},"composition":{{"primary_subject":"...","secondary_subject":"...","visual_anchor":"...","secondary_anchor":"...","layout":"...","crop_instruction":"...","background_treatment":"blur_and_darken|subtle_contrast","product_scale":"natural|medium|large","person_scale":"natural|medium|large","overlay_text":"...","text_position":"top|bottom|center","text_treatment":"...","remove_or_suppress":["..."],"supporting_asset_roles":["product"]}},"advice":{{"overall":"...","strengths":["..."],"weaknesses":["..."],"recommended_uploads":[{{"type":"product_cutout","priority":"high|medium|low","reason":"..."}}],"highest_value_change":"..."}}}}
 
 RULES
+- When reviewing a finished render, assess the actual full-size and small preview images, not the quality of its ingredients. Inspect legibility, hierarchy, subject clarity, contrast, curiosity, distinctiveness, clean edges, topic match, promise consistency and title complementarity. Give concrete fixes, not a predicted CTR or viral score.
+- A small preview is a second rendition of the same thumbnail, never a separate asset to paste into the image.
 - Editorial transformation allowed; factual transformation prohibited.
 - Do not invent products, branding, outcomes, emotional reactions, or before/after states.
 - Recommend at most one optional upload, only when it would materially improve this thumbnail.
+- Set composition.layout to feature_closeup only if the first image visibly shows an identifiable close-up of the feature named in the brief.
+- Set composition.layout to in_use only if the first image visibly shows the relevant action or demonstration. A person merely holding the product does not qualify.
+- Use product_detail only with a whole-product image and a separate detail view of that product. Use test_result only when a legible result is visible and supported by the brief.
 - Use supporting_asset_roles to name uploaded asset roles that should appear in the final composition; leave it empty when uploads do not improve the thumbnail.
 
 TITLE
@@ -1263,6 +1363,9 @@ def _enrich_variants_with_vision(
             variant.assessment = assessment
         if composition is not None:
             variant.composition = composition
+            if variant.frame_path and Path(variant.frame_path).is_file() and composition.layout in {"feature_closeup", "in_use"}:
+                variant.visual_layout = composition.layout
+                variant.visual_layout_frame = variant.frame_path
         if advice is not None:
             variant.advice = advice
         if assessment is not None or composition is not None or advice is not None:
@@ -1290,7 +1393,11 @@ def recheck_rendered_thumbnail(
         raise ValueError(f"unsupported backend for rechecking: {backend!r}")
     assess = globals()[assessor_name]
     try:
-        assessment, _composition, _advice = assess(model, variant, brief, images=[variant.rendered_path])
+        images = [variant.rendered_path]
+        preview = Path(variant.rendered_path).with_name(f"{Path(variant.rendered_path).stem}-168.jpg")
+        if preview.is_file():
+            images.append(str(preview))
+        assessment, _composition, _advice = assess(model, variant, brief, images=images)
     except Exception as exc:
         # Unlike `_enrich_variants_with_vision` (which silently skips a failed
         # variant during planning since heuristic data is already in place),
@@ -1323,7 +1430,10 @@ def _attach_assistant_fields(
         )
         plan.strategy = variant.strategy
         plan.overlay_text = variant.overlay_text
-        plan.text_position = variant.text.position
+        if preserve_existing and not variant.text_position_edited:
+            variant.text.position = plan.text_position
+        else:
+            plan.text_position = variant.text.position
         if package.uploaded_assets and not plan.supporting_asset_roles:
             plan.supporting_asset_roles = _planned_supporting_asset_roles(package.uploaded_assets, plan.layout)
         variant.assessment = assessment
@@ -1371,7 +1481,7 @@ def heuristic_thumbnail_variants(
     uploaded_assets: list[UploadedThumbnailAsset] | None = None,
 ) -> ThumbnailVariantPackage:
     style_intent = style_intent if style_intent in STYLE_INTENTS else "balanced"
-    variants = [_heuristic_variant(strategy, i, titles, frames, brief, style_intent) for i, strategy in enumerate(STRATEGIES)]
+    variants = [_heuristic_variant(strategy, i, titles, frames, transcript, brief, style_intent) for i, strategy in enumerate(STRATEGIES)]
     package = ThumbnailVariantPackage(
         frames=frames,
         variants=variants,
@@ -1381,6 +1491,34 @@ def heuristic_thumbnail_variants(
         fallback_reason=reason,
     )
     return _attach_assistant_fields(package, transcript, brief)
+
+
+OVERLAY_OPTION_COUNT = 3
+
+# Shared by the first-pass plan and "Suggest other text", so both judge overlay
+# text the same way. Without the stand-alone test, models reach for accurate but
+# meaningless-at-a-glance technical details ("Circuit Rebuilding").
+OVERLAY_CRAFT_RULES = f"""OVERLAY TEXT CRAFT
+Thumbnail text is read in under a second by someone scrolling who has NOT watched the video. Together with the title it is the hook; it is not a summary of a detail from inside the video.
+- Draw it ONLY from what the video is mainly about: the packaging brief's core_topic, primary_subjects, primary_claim and result_or_conclusion. Never build it from a passing aside, analogy or background explanation, however accurate.
+- It must not be readable as a different kind of video. Example of the failure to avoid: a gear review that briefly explains how its software models an amplifier must not get "Circuit Rebuilding", which reads like an electronics repair video.
+- It must make sense on its own to a newcomer: plain, everyday words. No internal technical terms, process descriptions or abstract feature names that only make sense after watching (bad: "Circuit Rebuilding", "Dynamic Response", "Thermal Throttling Behaviour").
+- 1-{OVERLAY_MAX_WORDS} words, at most {OVERLAY_MAX_CHARS} characters, readable at phone size. Concrete beats clever; short punchy words a viewer would say out loud.
+- Match the shape to the strategy:
+  - search: the identifier or key fact a searcher cares about - a name, price, number or spec (e.g. "33 Amps", "M2 vs M3", "5-Minute Setup").
+  - browse: one honest question, contrast or tension (e.g. "Cheap vs Pro?", "Do You Need It?", "Better Than the Original?").
+  - outcome: the verdict, result or payoff the video actually reaches (e.g. "Worth It?", "Clear Winner", "Saved 3 Hours").
+- Copy prices, numbers and specs exactly as stated in the transcript, including the currency (a price said in pounds is "£99", never "$99"). Never round, convert or invent a figure.
+- Complement the title rather than repeating it word for word; reusing the key name, price or number is fine when that is the hook.
+- Prefer a proven thumbnail FORMAT when the transcript supports it, and use a DIFFERENT format for each of the three options where possible:
+  - time-later verdict: "2 Weeks Later", "1 Year Later" - ONLY when the creator states that period of use.
+  - versus: "$660 vs $59", "Pro vs Not Pro" - ONLY when the video really compares those two things.
+  - number / price / spec: "33 Amps", "Only £99", "5-Minute Setup".
+  - question with a specific stake: "How Smart Is This Guitar?", "Worth £1,000?" - never a bare or vague question; name the thing or the stake.
+  - verdict / statement: "I Finally Tried It", "Clear Winner", "Not For Beginners".
+- Put the payoff word(s) LAST so they can be set biggest ("How Smart / IS THIS GUITAR?"); 2-4 words is the sweet spot.
+- Add something the title does not say (a number, a stake, a verdict) rather than restating it.
+- Self-check before answering: would someone who has never seen this video understand it AND want to click, instantly? If not, rewrite it."""
 
 
 def _variant_prompt(
@@ -1396,7 +1534,7 @@ def _variant_prompt(
         f'{i}. [{STRATEGIES[i] if i < len(STRATEGIES) else "extra"}] "{t.title}" — {t.reason}' for i, t in enumerate(titles)
     ) or "(no title candidates supplied)"
     brief_json = (brief or PackagingBrief()).model_dump_json(indent=2)
-    assets_json = [asset.model_dump() for asset in uploaded_assets]
+    assets_json = [asset.model_dump() for asset in uploaded_assets if asset.role != "reference"]
     return f"""You are pairing each of the following YouTube titles with ONE coherent thumbnail concept, so that title and thumbnail together form a single truthful package.
 
 Use ONLY information supported by the packaging brief and transcript context below. You cannot see the candidate frames, so never claim a facial expression, object or visual detail the nearby transcript doesn't support. Choose, for each title, the candidate timestamp whose nearby content best matches that title's angle.
@@ -1404,18 +1542,24 @@ Use ONLY information supported by the packaging brief and transcript context bel
 Return exactly one valid JSON object and nothing else. Keep it small and exact — do not add extra top-level keys, and do not nest anything beyond what's shown here.
 
 SCHEMA
-{{"variants":[{{"strategy":"search","overlay_text":"...","visual_rationale":"...","audience_promise":"...","frame_timestamp":0.0}},{{"strategy":"browse","overlay_text":"...","visual_rationale":"...","audience_promise":"...","frame_timestamp":0.0}},{{"strategy":"outcome","overlay_text":"...","visual_rationale":"...","audience_promise":"...","frame_timestamp":0.0}}]}}
+{{"variants":[{{"strategy":"search","overlay_text":"...","overlay_options":["...","...","..."],"visual_rationale":"...","audience_promise":"...","frame_timestamp":0.0}},{{"strategy":"browse","overlay_text":"...","overlay_options":["...","...","..."],"visual_rationale":"...","audience_promise":"...","frame_timestamp":0.0}},{{"strategy":"outcome","overlay_text":"...","overlay_options":["...","...","..."],"visual_rationale":"...","audience_promise":"...","frame_timestamp":0.0}}]}}
 
 RULES
 - Return exactly 3 objects in the "variants" array, one per strategy — search, browse, outcome, in that order — each with the "strategy" field set to exactly that word.
-- The overlay must ADD information, evidence or tension beyond the paired title. Never restate or closely paraphrase the title.
-- overlay_text: 0-{OVERLAY_MAX_WORDS} words, empty allowed when the frame alone is strong enough.
+- overlay_text: your best overlay for that title, following OVERLAY TEXT CRAFT below. Empty is allowed when the frame alone is strong enough.
+- overlay_options: {OVERLAY_OPTION_COUNT} further, genuinely different overlay alternatives for the same title (e.g. a number, a question, a verdict), following the same craft rules.
 - visual_rationale: one sentence grounding the frame choice in supported evidence (why this frame fits this title/strategy).
+- Design the picture first: one dominant subject, at most one supporting visual, and one idea readable at 320px. Explain the actual visual hierarchy and its connection to the title in visual_rationale; a transcript summary is not a visual concept.
+- Make the three concepts meaningfully different: search shows the identifiable subject; browse exposes a supported question or contrast; outcome foregrounds evidence of the actual payoff. A different caption on the same shot is not enough when better evidence exists.
+- Frame signals are fallible OpenCV heuristics. Among relevant presenter shots prefer two_eyes=true, then smile=true and a sharp face. Never sacrifice the product/result evidence just to include a face, and never claim verified gaze or emotion from these signals.
+- Do not force different timestamps when only one strong, relevant shot exists. Do not invent a comparison or before/after picture.
 - audience_promise: one short phrase describing the truthful payoff a viewer gets, drawn from the packaging brief's viewer_payoff/result_or_conclusion — never invented.
 - Never imply anything listed under must_not_imply in the packaging brief.
 - Avoid generic clickbait phrasing ("You Won't Believe", "Shocking", "Secret", "Game Changer").
 - Style intent is {style_intent!r}: clear means restrained and informative, balanced means moderate hierarchy, bold means stronger crop/contrast/text. The same factual truth rules apply to all styles.
 - Factual transformations are prohibited: do not invent products, alter branding, falsify results, fabricate reactions, or create unsupported before/after states.
+
+{OVERLAY_CRAFT_RULES}
 
 TITLES (one variant per row, in strategy order)
 {title_block}
@@ -1481,15 +1625,44 @@ def _clean_overlay_ideas(raw: list[object], title: str, exclude: list[str], limi
     return ideas
 
 
+_SPOKEN_PERIOD = re.compile(
+    r"\b(?:after|for|been using (?:it|this) for|spent)\s+(?:about\s+|over\s+|nearly\s+)?"
+    r"(\d+|a|one|two|three|four|five|six|seven|eight|nine|ten|twelve)\s+(day|week|month|year)s?\b", re.IGNORECASE)
+_SPOKEN_PRICE = re.compile(r"[$£€]\s?\d{1,3}(?:,\d{3})*(?:\.\d\d)?(?![\d])|[$£€]\s?\d+(?:\.\d\d)?")
+
+
+def format_overlay_ideas(transcript: Transcript | None) -> list[str]:
+    """Proven-format phrases that the transcript actually supports: a stated
+    period of use ("3 Months Later") and stated prices ("Only £99?")."""
+    if transcript is None:
+        return []
+    text = " ".join(segment.text for segment in transcript.segments)
+    ideas: list[str] = []
+    period = _SPOKEN_PERIOD.search(text)
+    if period:
+        amount, unit = period.group(1).lower(), period.group(2).lower()
+        amount = "1" if amount in {"a", "one"} else amount
+        plural = "" if amount == "1" else "s"
+        ideas.append(f"{amount.title()} {unit.title()}{plural} Later")
+    prices = list(dict.fromkeys(match.group(0).replace(" ", "") for match in _SPOKEN_PRICE.finditer(text)))
+    if len(prices) >= 2:
+        ideas.append(f"{prices[0]} vs {prices[1]}")
+    elif prices:
+        ideas.append(f"Worth {prices[0]}?")
+    return ideas
+
+
 def heuristic_overlay_ideas(
     variant: ThumbnailVariant,
     brief: PackagingBrief | None,
     exclude: list[str] | None = None,
     limit: int = OVERLAY_IDEA_COUNT,
+    transcript: Transcript | None = None,
 ) -> list[str]:
-    """Offline fallback: short phrases lifted from the packaging brief (which is
-    itself transcript-derived), then a few safe strategy-specific stock phrases."""
-    raw: list[object] = []
+    """Offline fallback: proven-format phrases the transcript supports, then short
+    phrases lifted from the packaging brief (itself transcript-derived), then a
+    few safe strategy-specific stock phrases."""
+    raw: list[object] = list(format_overlay_ideas(transcript))
     if brief:
         if variant.strategy == "outcome":
             raw += [brief.result_or_conclusion, brief.viewer_payoff, brief.primary_claim]
@@ -1514,9 +1687,11 @@ It is shown next to this title: "{variant.title}"
 
 Return exactly one JSON object and nothing else: {{"ideas": ["...", "..."]}}
 
+This thumbnail's strategy is: {variant.strategy}.
+
+{OVERLAY_CRAFT_RULES}
+
 RULES
-- Each idea is 1-{OVERLAY_MAX_WORDS} words and at most {OVERLAY_MAX_CHARS} characters, readable at phone size.
-- Each idea must ADD information, evidence or tension beyond the title. Never restate the title.
 - Make the ideas genuinely different from each other (e.g. a number, a contrast, a verdict, a question).
 - Use only facts supported by the packaging brief and transcript. Never imply anything in must_not_imply.
 - No generic clickbait ("You Won't Believe", "Shocking", "Secret", "Game Changer").
@@ -1555,9 +1730,9 @@ def suggest_overlay_ideas(
                     return ideas
         except Exception:
             pass
-    ideas = heuristic_overlay_ideas(variant, brief, exclude=avoid, limit=count)
+    ideas = heuristic_overlay_ideas(variant, brief, exclude=avoid, limit=count, transcript=transcript)
     # Every stock phrase already shown: start over rather than return nothing.
-    return ideas or heuristic_overlay_ideas(variant, brief, limit=count)
+    return ideas or heuristic_overlay_ideas(variant, brief, limit=count, transcript=transcript)
 
 
 def _opening_delivers_promise(transcript: Transcript, brief: PackagingBrief | None, window: float = 60.0) -> bool:
@@ -1726,11 +1901,13 @@ def generate_thumbnail_variants(
                         f"{[str(v.get('strategy')) for v in raw_variants if isinstance(v, dict)]!r}; "
                         f"top-level response keys: {sorted(raw.keys()) if isinstance(raw, dict) else type(raw).__name__!r})"
                     )
-                overlay_text = _safe_overlay(
-                    str(item.get("overlay_text", "")), max_words=OVERLAY_MAX_WORDS, max_chars=OVERLAY_MAX_CHARS
-                )
+                overlay_text = _trim_overlay_idea(str(item.get("overlay_text", "")))
                 frame = _nearest_frame(frames, item.get("frame_timestamp"))
                 title = titles[index].title if index < len(titles) else ""
+                raw_options = item.get("overlay_options")
+                overlay_options = _clean_overlay_ideas(
+                    raw_options if isinstance(raw_options, list) else [], title, [overlay_text], OVERLAY_OPTION_COUNT
+                )
                 variants.append(
                     ThumbnailVariant(
                         variant_id=_new_variant_id(),
@@ -1741,6 +1918,7 @@ def generate_thumbnail_variants(
                         frame_timestamp=frame.timestamp if frame else None,
                         frame_path=frame.path if frame else None,
                         overlay_text=overlay_text,
+                        overlay_options=overlay_options,
                         visual_rationale=str(item.get("visual_rationale", "")).strip(),
                         audience_promise=str(item.get("audience_promise", "")).strip(),
                         source="llm",
@@ -1781,7 +1959,10 @@ def generate_thumbnail_variants(
     _enrich_variants_with_vision(package, model, backend, brief, on_progress=on_progress)
     package = _attach_assistant_fields(package, transcript, brief, preserve_existing=True)
     report("Checking thumbnail plans against the title and transcript")
-    for variant in package.variants:
+    from youtube_ready.thumbnail_design import diversify_presets, make_design
+
+    for variant, preset in zip(package.variants, diversify_presets(package.variants)):
+        variant.design = make_design(variant, preset)
         variant.warnings = validate_variant(
             variant, brief, transcript=transcript, prohibited_phrases=prohibited_phrases
         )

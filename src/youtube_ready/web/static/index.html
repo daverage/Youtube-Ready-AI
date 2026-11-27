@@ -166,7 +166,10 @@
                 <h3 class="studio-title">Thumbnails</h3>
                 <p class="results-sub" id="studio-provenance"></p>
               </div>
-              <a class="ghost-btn small" id="studio-download-all">Download all 3 (.zip)</a>
+              <div class="studio-toolbar-actions">
+                <button type="button" class="ghost-btn small" id="studio-expand" aria-pressed="false">Expand workspace</button>
+                <a class="ghost-btn small" id="studio-download-all">Download all 3 (.zip)</a>
+              </div>
             </div>
             <div class="studio-activity" id="studio-activity" hidden>
               <span class="studio-activity-spinner" aria-hidden="true"></span>
@@ -175,6 +178,7 @@
                 <span class="studio-activity-time" id="studio-activity-time"></span>
               </div>
             </div>
+            <div id="studio-tools" class="studio-tools" hidden></div>
             <div class="studio-switcher" id="studio-switcher"></div>
             <div class="studio-editor" id="studio-editor"></div>
           </div>

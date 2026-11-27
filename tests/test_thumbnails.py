@@ -144,3 +144,98 @@ def test_select_top_frames_excludes_duplicates_and_blurry(tmp_path: Path):
     paths = {f.path for f in top}
     assert "a.jpg" not in paths
     assert "c.jpg" in paths
+
+
+def test_shortlist_keeps_smiling_take_before_duplicate_suppression(tmp_path, monkeypatch):
+    from PIL import Image
+    from youtube_ready import thumbnails
+
+    frames = []
+    for name, score, smile in [("blink", 70, False), ("smile", 210, True)]:
+        path = tmp_path / f"{name}.jpg"
+        Image.new("RGB", (128, 72), "gray").save(path)
+        frames.append(ThumbnailFrame(
+            timestamp=len(frames) * 5, path=str(path), sharpness=50,
+            has_face=True, face_take_score=score, eyes_visible=smile,
+            has_smile=smile, is_duplicate=smile,
+        ))
+    monkeypatch.setattr(thumbnails, "_score_frames", lambda frames: frames)
+    selected = select_top_frames(frames, count=1)
+    assert selected[0].path.endswith("smile.jpg")
+    assert not selected[0].is_duplicate
+
+
+def test_face_signals_require_separated_eyes_and_lower_face_smile(monkeypatch):
+    import numpy as np
+    from types import SimpleNamespace
+    from youtube_ready import thumbnails
+
+    class Cascade:
+        def __init__(self, boxes):
+            self.boxes = boxes
+
+        def detectMultiScale(self, *_args, **_kwargs):
+            return self.boxes
+
+    monkeypatch.setattr(thumbnails, "_FACE_CASCADE", Cascade([(0, 0, 100, 100)]))
+    eyes = Cascade([(15, 20, 15, 10), (17, 21, 15, 10)])
+    smiles = Cascade([(25, 15, 40, 20)])
+    monkeypatch.setattr(thumbnails, "_EYE_CASCADE", eyes)
+    monkeypatch.setattr(thumbnails, "_SMILE_CASCADE", smiles)
+    cv2 = SimpleNamespace(CV_64F=0, Laplacian=lambda *_: np.array([1., 10.]))
+    gray = np.zeros((200, 200))
+    weak = thumbnails._face_take_features(cv2, gray)
+    assert weak[1:] == (False, False)
+    eyes.boxes = [(15, 20, 15, 10), (65, 20, 15, 10)]
+    smiles.boxes = [(25, 65, 40, 20)]
+    strong = thumbnails._face_take_features(cv2, gray)
+    assert strong[1:] == (True, True)
+    assert strong[0] > weak[0]
+
+
+def test_automatic_presenter_refinement_is_bounded_and_handles_unavailable_search(tmp_path, monkeypatch):
+    from youtube_ready import thumbnails
+
+    frames = [ThumbnailFrame(timestamp=i * 10, path=f"{i}.jpg", has_face=True) for i in range(8)]
+    monkeypatch.setattr(thumbnails, "_score_frames", lambda frames: frames)
+    calls = []
+
+    def better(_video, path, timestamp, _output):
+        calls.append(path)
+        if len(calls) == 1:
+            return ThumbnailFrame(timestamp=timestamp + 0.5, path="better.jpg")
+        raise ValueError("No stronger take")
+
+    monkeypatch.setattr(thumbnails, "find_better_take", better)
+    refined = thumbnails._refine_presenter_frames(Path("video.mp4"), frames, tmp_path)
+    assert len(calls) == 4
+    assert len(refined) == len(frames)
+    assert refined[0].path == "better.jpg"
+    assert refined[-1].path == frames[-1].path
+
+
+def test_fallback_chooses_relevant_frame_instead_of_list_position():
+    from youtube_ready.models import PackagingBrief, TitleSuggestion
+    from youtube_ready.thumbnails import heuristic_thumbnail_variants
+
+    frames = [ThumbnailFrame(timestamp=0, path="intro.jpg"), ThumbnailFrame(timestamp=50, path="gain.jpg")]
+    transcript = Transcript(language="en", duration=70, segments=[
+        TranscriptSegment(start=0, end=5, text="Hello and welcome back everyone"),
+        TranscriptSegment(start=45, end=60, text="Set input gain for clean guitar audio"),
+    ])
+    package = heuristic_thumbnail_variants(frames, transcript,
+        [TitleSuggestion(title="Set input gain", reason="search")],
+        brief=PackagingBrief(core_topic="input gain", result_or_conclusion="Clean guitar audio"))
+    assert package.variants[0].frame_path == "gain.jpg"
+    assert package.variants[1].overlay_text != "What Happens Next"
+    assert package.variants[2].overlay_text == "Clean guitar audio"
+
+
+def test_format_overlay_ideas_come_only_from_what_was_said():
+    from youtube_ready.models import Transcript, TranscriptSegment
+    from youtube_ready.thumbnails import format_overlay_ideas
+
+    said = Transcript(duration=60, segments=[TranscriptSegment(start=0, end=5, text="I've been using it for three months now."),
+                                             TranscriptSegment(start=5, end=9, text="The boutique one is $660 and this is $59.")])
+    assert format_overlay_ideas(said) == ["Three Months Later", "$660 vs $59"]
+    assert format_overlay_ideas(Transcript(duration=5, segments=[TranscriptSegment(start=0, end=5, text="Hello there.")])) == []

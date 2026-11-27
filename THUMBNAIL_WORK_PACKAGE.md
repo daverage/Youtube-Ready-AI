@@ -6,7 +6,22 @@ Move thumbnail creation from a simple frame-and-overlay renderer into a small as
 
 The product should support users with no extra assets while giving users with better images a clear path to materially improve the result.
 
-## Work Status (2026-09-15)
+## Composition Studio Update (2026-11-25)
+
+The research in [THUMBNAIL_RESEARCH.md](THUMBNAIL_RESEARCH.md) now has an initial implementation:
+
+- Executable, persisted layers with source crops, normalized bounds, back-to-front order, and protected text regions.
+- Natural/photo-led, headline, close-up, product, presenter/product, evidence and supported comparison layouts.
+- Three visual hypotheses for one fixed title; paired-title mode remains available through individual title edits and the API.
+- PNG alpha, local OpenCV cutouts, optional explicitly configured U2Net inference, and intact-photo fallbacks. Background blur preserves the masked foreground.
+- Uploaded style references supply measured colours and optional local-vision layout/typography estimates; their factual content is excluded from thumbnail source assessments.
+- Per-layer refinements, text treatments, role corrections, twenty saved versions, and restoration after reopening or moving a publishing pack.
+- Feed-context previews, 320px/168px render previews, concrete layout checks, and optional vision critique of full/small renders.
+- ZIP exports include full-size images, small previews, a contact sheet and experiment manifest. Studio test results, including inconclusive outcomes, can be recorded locally.
+
+Validation: 141 automated tests passed, JavaScript syntax and Python compilation passed, and sample compositions were rendered and visually inspected using an existing local guitar-video frame. Browser automation was unavailable, so the live UI still needs a browser walkthrough. Optional U2Net and local-vision integrations were tested with mocked backends, not downloaded model weights. Real click/watch performance remains unmeasured; the studio does not provide a calibrated performance prediction.
+
+## Previous Work Status (2026-09-15)
 
 The thumbnail assistant is fully implemented and wired into the web UI, including all items previously tracked under "Remaining" below. The core transcription workflow remains the default: thumbnail frame extraction, thumbnail-specific AI analysis, and thumbnail rendering run only after the user explicitly starts thumbnail planning or rendering. Quick start installs the optional thumbnail dependencies and, on Apple Silicon, the MLX language and vision packages.
 
@@ -525,3 +540,14 @@ These are product tuning questions rather than blockers for the remaining implem
 - The system explains why a thumbnail works and how it could be improved.
 - Editorial transformations are allowed while factual transformations are guarded against.
 - The final experience feels like a guided thumbnail assistant rather than a one-shot generator.
+
+Reference adherence and manual cutout refinement:
+- Local vision can supply validated colours and normalized headline geometry,
+  alignment, size and lettering treatment. Rendering respects supplied placement,
+  and layout rebuilds reapply reference styling.
+- Picture panel exposes per-image Restore/Erase mask brushes, stroke undo and
+  an alpha checkerboard. Immutable local masks preserve source files and version
+  history; both aligned video foregrounds and independent layers use corrections.
+- Validation: 154 pytest tests pass; optional studio DOM suite, JS syntax and
+  diff whitespace checks pass. Interactive browser brush QA remains outstanding
+  because no browser session was available.

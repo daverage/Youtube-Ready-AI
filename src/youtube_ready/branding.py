@@ -8,16 +8,24 @@ from youtube_ready.models import BrandingProfile, ThumbnailFeedbackEntry
 
 _STORE_DIR = Path.home() / ".youtube_ready"
 _BUNDLED_FONTS_DIR = Path(__file__).parent / "assets" / "fonts"
-_DEFAULT_FONT_FILE = "DejaVuSans-Bold.ttf"
-_DEFAULT_FONT_NAME = "DejaVu Sans Bold (default)"
+_DEFAULT_FONT_FILE = "Anton-Regular.ttf"
+_DEFAULT_FONT_NAME = "Anton (default)"
 _BUNDLED_FONT = _BUNDLED_FONTS_DIR / _DEFAULT_FONT_FILE
 _FONT_SUFFIXES = {".ttf", ".otf", ".ttc"}
 
-# A handful of standard, permissively-licensed defaults so there's real choice
-# without requiring a network fetch or a system font scan. All bold weights,
-# since bold reads best for thumbnail overlay text at small sizes.
+# Bundled so every machine renders identically with no network fetch. The
+# Google Fonts faces (OFL/Apache, see LICENSE_GOOGLE_FONTS_OFL.txt) are heavy
+# display faces that stay legible at the 168px sidebar size; condensed ones
+# (Anton, Bebas Neue) fit big stacked headlines. Creators can add their own.
 _BUNDLED_FONT_NAMES = {
     _DEFAULT_FONT_FILE: _DEFAULT_FONT_NAME,
+    "BebasNeue-Regular.ttf": "Bebas Neue",
+    "ArchivoBlack-Regular.ttf": "Archivo Black",
+    "Poppins-Black.ttf": "Poppins Black",
+    "PassionOne-Black.ttf": "Passion One",
+    "Bangers-Regular.ttf": "Bangers",
+    "LuckiestGuy-Regular.ttf": "Luckiest Guy",
+    "DejaVuSans-Bold.ttf": "DejaVu Sans Bold",
     "DejaVuSerif-Bold.ttf": "DejaVu Serif Bold",
     "DejaVuSansMono-Bold.ttf": "DejaVu Sans Mono Bold",
     "STIXGeneralBol.ttf": "STIX Bold Serif",
