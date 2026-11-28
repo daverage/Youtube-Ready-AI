@@ -332,3 +332,55 @@ def test_thin_metadata_reply_is_retried_once_before_falling_back():
     result = metadata.generate_metadata(transcript, model="m", call=call)
     assert attempts["metadata"] == 2
     assert result.source == "llm"
+
+
+def test_empty_description_twice_keeps_ai_titles_and_fills_description_from_rules():
+    from youtube_ready.models import Transcript, TranscriptSegment
+
+    transcript = Transcript(
+        language="en",
+        duration=600,
+        segments=[TranscriptSegment(start=i * 20, end=i * 20 + 15, text=f"The Enya Inspire Pro AL smart guitar part {i} looper speaker carbon.") for i in range(30)],
+    )
+    seen_schema = {}
+
+    def call(model, prompt, **kwargs):
+        schema = kwargs.get("schema") or {}
+        if schema.get("title") == "LLMMetadata":
+            seen_schema.update(schema)
+            return {
+                "titles": [{"title": "Enya Inspire Pro AL Review: Smart Guitar Tested", "reason": "search"},
+                           {"title": "Is the Enya Inspire Pro AL Worth It?", "reason": "browse"},
+                           {"title": "Enya Inspire Pro AL: Great for Rehearsal", "reason": "outcome"}],
+                "description": "", "hashtags": ["#Enya"], "tags": ["enya inspire pro al"],
+            }
+        return {}
+
+    result = metadata.generate_metadata(transcript, model="m", call=call)
+    assert result.source == "llm"
+    assert result.description.strip()
+    assert seen_schema["properties"]["description"]["minLength"] >= 1
+    assert "description" in seen_schema["required"]
+
+
+def test_whitespace_runaway_is_cut_short_and_retried(monkeypatch):
+    calls = []
+
+    class FakeOllama:
+        @staticmethod
+        def chat(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                # valid start, then endless padding instead of closing the object
+                return iter([{"message": {"content": '{"titles": [{"title": "A"'}}]
+                            + [{"message": {"content": "\n  "}}] * 10_000)
+            return iter([{"message": {"content": '{"chapters": []}'}}])
+
+    monkeypatch.setitem(sys.modules, "ollama", FakeOllama)
+    assert metadata._call_ollama("m", "p") == {"chapters": []}
+    assert len(calls) == 2 and calls[0]["stream"] is True
+
+
+def test_finished_json_followed_by_padding_is_kept():
+    chunks = [{"message": {"content": '{"ok": true}'}}] + [{"message": {"content": "\n"}}] * 500
+    assert metadata._collect_stream(iter(chunks)) == '{"ok": true}'

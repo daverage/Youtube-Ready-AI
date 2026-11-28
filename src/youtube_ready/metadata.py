@@ -42,6 +42,21 @@ class LLMMetadata(BaseModel):
     tags: list[str] = Field(default_factory=list)
 
 
+def _metadata_schema() -> dict:
+    """LLMMetadata's schema with the fields the model must actually fill.
+
+    With schema-constrained decoding the model can't return an empty
+    description or no titles, which a plain ``""`` default would allow."""
+    schema = LLMMetadata.model_json_schema()
+    props = schema["properties"]
+    props["description"]["minLength"] = 120
+    props["titles"]["minItems"] = 3
+    props["hashtags"]["minItems"] = 3
+    props["tags"]["minItems"] = 8
+    schema["required"] = ["titles", "description", "hashtags", "tags"]
+    return schema
+
+
 class LLMChapters(BaseModel):
     chapters: list[Chapter] = Field(default_factory=list)
 
@@ -90,22 +105,77 @@ def ollama_chat(
         "keep_alive": OLLAMA_KEEP_ALIVE,
     }
     try:
-        response = ollama.chat(think=False, **kwargs)
+        response = ollama.chat(think=False, stream=True, **kwargs)
     except Exception as exc:  # noqa: BLE001 - older servers/models reject the think flag
         if "think" not in str(exc).lower():
             raise
-        response = ollama.chat(**kwargs)
-    return response["message"]["content"]
+        response = ollama.chat(stream=True, **kwargs)
+    if isinstance(response, dict) or hasattr(response, "message"):  # non-streaming client/test double
+        return response["message"]["content"]
+    return _collect_stream(response)
 
 
-def _call_ollama(model: str, prompt: str, *, schema: dict | None = None, temperature: float | None = None) -> dict:
-    content = ollama_chat(model, [{"role": "user", "content": prompt}], schema=schema, temperature=temperature)
+class RunawayReplyError(ValueError):
+    """The model got stuck emitting whitespace instead of finishing its JSON."""
+
+
+RUNAWAY_WHITESPACE = 120
+
+
+def _collect_stream(chunks) -> str:
+    """Join a streamed reply, stopping early on whitespace runaway.
+
+    Schema-constrained decoding sometimes writes valid JSON and then emits only
+    newlines/spaces until the token cap (minutes wasted, unparseable result).
+    Stopping as soon as the tail is pure whitespace turns that into a fast,
+    retryable failure."""
+    parts: list[str] = []
+    trailing = 0
+    for chunk in chunks:
+        piece = chunk["message"]["content"] if isinstance(chunk, dict) else chunk.message.content
+        piece = piece or ""
+        parts.append(piece)
+        trailing = trailing + len(piece) if not piece.strip() else len(piece) - len(piece.rstrip())
+        if trailing >= RUNAWAY_WHITESPACE:
+            text = "".join(parts).strip()
+            # A finished object followed by padding is still a good answer.
+            try:
+                json.loads(_extract_json_object(text))
+                close = getattr(chunks, "close", None)
+                if close:
+                    close()
+                return text
+            except (ValueError, json.JSONDecodeError):
+                close = getattr(chunks, "close", None)
+                if close:
+                    close()
+                raise RunawayReplyError("model reply degenerated into whitespace") from None
+    return "".join(parts)
+
+
+# Text replies (brief, metadata, chapters, titles) are well under ~1.5k tokens.
+# A tight cap matters: constrained decoding occasionally runs away emitting
+# whitespace, and at 8192 tokens that burns ~4 minutes before failing.
+TEXT_NUM_PREDICT = 3072
+
+
+def _call_ollama(model: str, prompt: str, *, schema: dict | None = None, temperature: float | None = None,
+                 num_predict: int = DEFAULT_NUM_PREDICT) -> dict:
+    for attempt in range(3):
+        try:
+            content = ollama_chat(model, [{"role": "user", "content": prompt}], schema=schema, temperature=temperature,
+                                  num_predict=num_predict)
+            break
+        except RunawayReplyError:
+            if attempt == 2:
+                raise
     return json.loads(_extract_json_object(content))
 
 
 def invoke(
-    call: Callable[..., dict], model: str, prompt: str, *, schema: type[BaseModel] | None = None,
+    call: Callable[..., dict], model: str, prompt: str, *, schema: type[BaseModel] | dict | None = None,
     temperature: float | None = None,
+    num_predict: int | None = None,
 ) -> dict:
     """Call a backend, passing the response schema/temperature only to callables that
     accept them (test doubles and older callables keep the plain (model, prompt) form)."""
@@ -118,9 +188,11 @@ def invoke(
         params = {}
     accepts_kwargs = any(p.kind is p.VAR_KEYWORD for p in params.values())
     if schema is not None and (accepts_kwargs or "schema" in params):
-        extra["schema"] = schema.model_json_schema()
+        extra["schema"] = schema if isinstance(schema, dict) else schema.model_json_schema()
     if temperature is not None and (accepts_kwargs or "temperature" in params):
         extra["temperature"] = temperature
+    if num_predict is not None and (accepts_kwargs or "num_predict" in params):
+        extra["num_predict"] = num_predict
     return call(model, prompt, **extra)
 
 
@@ -359,7 +431,7 @@ def build_packaging_brief(
     if len(source) > MAX_SOURCE_CHARS:
         source = _summarize_long_transcript(source, model, call)
     try:
-        return PackagingBrief.model_validate(invoke(call, model, _brief_prompt(source, context), schema=PackagingBrief, temperature=0.3))
+        return PackagingBrief.model_validate(invoke(call, model, _brief_prompt(source, context), schema=PackagingBrief, temperature=0.3, num_predict=TEXT_NUM_PREDICT))
     except (Exception, ValidationError):
         return PackagingBrief(core_topic=_title_seed(transcript), primary_subjects=[_title_seed(transcript)])
 
@@ -504,7 +576,7 @@ def generate_chapters(
     try:
         if len(source) > MAX_SOURCE_CHARS:
             source = _summarize_long_transcript(source, model, call)
-        proposed = LLMChapters.model_validate(invoke(call, model, _chapters_prompt(source, transcript.duration, context, brief), schema=LLMChapters, temperature=0.3))
+        proposed = LLMChapters.model_validate(invoke(call, model, _chapters_prompt(source, transcript.duration, context, brief), schema=LLMChapters, temperature=0.3, num_predict=TEXT_NUM_PREDICT))
     except (Exception, ValidationError):
         return fallback_chapters(transcript)
     return normalize_chapters(proposed.chapters, transcript)
@@ -701,10 +773,10 @@ def generate_metadata(
             # Small local models occasionally return a thin or malformed reply;
             # one retry is far cheaper than discarding a whole long video's AI output.
             last_error: Exception | None = None
-            for _attempt in range(2):
+            for _attempt in range(3):
                 try:
                     generated = LLMMetadata.model_validate(
-                        invoke(call, model, _prompt(source, transcript.duration, context, brief, channel_name), schema=LLMMetadata, temperature=0.5)
+                        invoke(call, model, _prompt(source, transcript.duration, context, brief, channel_name), schema=_metadata_schema(), temperature=0.5, num_predict=TEXT_NUM_PREDICT)
                     )
                     first_pass = [
                         TitleSuggestion(title=_trim_title(item.title), reason=item.reason.strip())
@@ -717,8 +789,10 @@ def generate_metadata(
                         transcript, brief=brief, model=model, call=call, source=source, extra=first_pass,
                         seed=_trim_title(_title_seed(transcript), PREFERRED_TITLE_MAX),
                     )
-                    if len(titles) < 2 or not generated.description.strip():
+                    if len(titles) < 2:
                         raise ValueError("metadata model returned too little usable content")
+                    if not generated.description.strip() and _attempt < 2:
+                        raise ValueError("metadata model returned an empty description")
                     break
                 except (Exception, ValidationError) as exc:  # noqa: PERF203
                     last_error = exc
@@ -735,7 +809,9 @@ def generate_metadata(
             metadata = PublishingMetadata(
                 titles=titles,
                 title_options=title_options,
-                description=generated.description.strip(),
+                # A still-empty description after the retry costs only that field.
+                description=generated.description.strip()
+                or heuristic_metadata(transcript, channel_name=channel_name).description,
                 hashtags=hashtags,
                 tags=tags,
                 chapters=generate_chapters(

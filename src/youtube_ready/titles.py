@@ -370,7 +370,7 @@ def generate_titles(
         try:
             from youtube_ready.metadata import invoke
 
-            raw = invoke(call, model, _titles_prompt(source or source_text, brief, facts), temperature=0.8)
+            raw = invoke(call, model, _titles_prompt(source or source_text, brief, facts), temperature=0.8, num_predict=2048)
             for item in _ModelTitles.model_validate(raw).titles:
                 strategy = item.strategy.lower() if item.strategy.lower() in STRATEGIES else "search"
                 if item.title.strip():
