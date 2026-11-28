@@ -60,6 +60,10 @@ def _apply_to_text(text: str, corrections: dict[str, str]) -> str:
         replacement = corrections.get(word.lower())
         if replacement is None:
             return word
+        # A correction typed with capitals is a deliberate spelling (Enya,
+        # XVive, NAM): use it exactly, even when Whisper heard "EMEA".
+        if replacement != replacement.lower():
+            return replacement
         if word.isupper() and len(word) > 1:
             return replacement.upper()
         if word[0].isupper():
