@@ -2561,3 +2561,141 @@ body.studio-open { overflow: hidden; }
 .studio-bg-delete.confirm { background: var(--danger, #e5484d) !important; }
 .studio-bg-delete .icon { width: 13px !important; height: 13px !important; }
 .studio-bg-upload { cursor: pointer; }
+
+/* --- Setup: header chip, home banner, checklist dialog ------------------ */
+.topbar-actions { display: flex; align-items: center; gap: 10px; }
+.status-chip {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 7px 14px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  font: inherit; font-size: 0.85rem; font-weight: 600; cursor: pointer;
+}
+.status-chip:hover { border-color: var(--accent-2); }
+.status-chip:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+.status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-dim); }
+.status-chip.is-ready .status-dot { background: var(--success); }
+.status-chip.is-todo .status-dot { background: #f59e0b; }
+
+.setup-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin-top: 18px; padding: 12px 14px; border-radius: 12px;
+  background: color-mix(in srgb, #f59e0b 10%, var(--surface));
+  border: 1px solid color-mix(in srgb, #f59e0b 35%, var(--border));
+  color: var(--text); font-size: 0.88rem;
+}
+
+.advanced { margin-top: 18px; border-top: 1px solid var(--border); padding-top: 14px; }
+.advanced > summary {
+  cursor: pointer; color: var(--text-dim); font-size: 0.85rem; font-weight: 600;
+  list-style: none; display: inline-flex; align-items: center; gap: 6px;
+}
+.advanced > summary::-webkit-details-marker { display: none; }
+.advanced > summary::before { content: "▸"; transition: transform 0.15s; }
+.advanced[open] > summary::before { transform: rotate(90deg); }
+.advanced .options { margin-top: 14px; }
+
+.setup-modal { max-width: 600px; }
+.setup-list { list-style: none; margin: 18px 0 0; padding: 0; display: grid; gap: 10px; }
+.setup-row {
+  display: grid; grid-template-columns: 28px 1fr auto; gap: 12px; align-items: center;
+  padding: 12px 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2);
+}
+.setup-mark {
+  width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center;
+  font-size: 0.8rem; font-weight: 700; color: #fff; background: var(--text-dim);
+}
+.setup-row.is-ok .setup-mark { background: var(--success); }
+.setup-row.is-warn .setup-mark { background: #d97706; }
+.setup-row.is-todo .setup-mark { background: var(--accent-2); }
+.setup-title { font-weight: 600; font-size: 0.92rem; }
+.setup-detail { color: var(--text-dim); font-size: 0.82rem; line-height: 1.4; margin-top: 2px; }
+.setup-row .primary-btn.small, .setup-row .ghost-btn.small { white-space: nowrap; text-decoration: none; }
+.setup-progress { width: 100%; margin-top: 14px; }
+.setup-note { min-height: 1em; margin: 10px 0 0; }
+@media (max-width: 560px) {
+  .setup-row { grid-template-columns: 28px 1fr; }
+  .setup-row > :last-child:not(.setup-body) { grid-column: 2; justify-self: start; }
+  .setup-banner { flex-direction: column; align-items: flex-start; }
+}
+
+/* --- Package view: copy-ready cards for YouTube Studio ------------------ */
+.package-view { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 14px 0 16px; }
+.package-view:empty { display: none; }
+.package-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; min-width: 0; }
+.package-card.wide { grid-column: 1 / -1; }
+.package-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.package-card h4 { margin: 0; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-dim); }
+.package-titles { margin: 0; padding-left: 20px; display: grid; gap: 8px; }
+.package-titles li strong { display: block; font-size: 0.98rem; }
+.package-titles li .hint { font-size: 0.78rem; }
+.package-text { margin: 0; font-size: 0.9rem; line-height: 1.55; white-space: pre-wrap; }
+.package-chapters { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.84rem; max-height: 260px; overflow: auto; }
+.package-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.package-chip { font-size: 0.78rem; padding: 3px 9px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); }
+.package-chip.hashtag { color: var(--accent-2); font-weight: 600; }
+.package-source { grid-column: 1 / -1; margin: 0; }
+@media (max-width: 720px) { .package-view { grid-template-columns: 1fr; } }
+
+/* --- Studio inspector: one consistent group / control system ----------- */
+.studio-group { border-top: 1px solid var(--border); padding: 4px 0; }
+.studio-tool-panel > .studio-section:first-child .studio-group:first-child,
+.studio-layer-effects > .studio-group:first-of-type { border-top: 1px solid var(--border); }
+.studio-group-title {
+  list-style: none; cursor: pointer; display: flex; align-items: center; justify-content: space-between;
+  padding: 10px 0; font-size: .78rem; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; opacity: .8;
+}
+.studio-group-title::-webkit-details-marker { display: none; }
+.studio-group-title::after { content: "▾"; font-size: .8rem; opacity: .6; transition: transform .15s; }
+.studio-group:not([open]) > .studio-group-title::after { transform: rotate(-90deg); }
+.studio-group-body { display: grid; gap: 8px; padding: 0 0 12px; }
+.studio-group-body > .studio-section { padding: 0; border: 0; margin: 0; }
+.studio-text-appearance, .studio-text-effects, .studio-layer-effects { padding-top: 0 !important; border-top: 0 !important; }
+
+/* Switches look like toggles everywhere in the studio. */
+.studio-switch { min-height: 28px; justify-content: space-between; flex-direction: row-reverse; }
+.studio-switch input {
+  appearance: none; -webkit-appearance: none; flex: none; width: 34px; height: 20px; border-radius: 999px;
+  background: rgba(127, 127, 140, .45); position: relative; cursor: pointer; transition: background .15s;
+}
+.studio-switch input::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%;
+  background: #fff; transition: transform .15s;
+}
+.studio-switch input:checked { background: var(--accent-2, #a855f7); }
+.studio-switch input:checked::after { transform: translateX(14px); }
+.studio-switch input:focus-visible { outline: 2px solid var(--accent-2, #a855f7); outline-offset: 2px; }
+.studio-switch > span { flex: 1; }
+
+.studio-effect { display: grid; gap: 6px; }
+.studio-effect-settings {
+  margin: 2px 0 6px 2px; padding: 8px 0 2px 12px; border-left: 2px solid var(--accent-2, #a855f7);
+  display: grid; gap: 2px;
+}
+
+.studio-slider-row { grid-template-columns: 72px 1fr 48px; margin: 2px 0; }
+.studio-editor-fields input[type="range"] { accent-color: var(--accent-2, #a855f7); width: 100%; }
+
+.studio-colour-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: .85rem; min-height: 30px; }
+.studio-colour-row input[type="color"] {
+  width: 36px; height: 24px; padding: 0; border: 1px solid rgba(255, 255, 255, .18); border-radius: 6px; background: none; cursor: pointer;
+}
+.studio-swatch-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 18px; }
+
+.studio-subgroup { margin-top: 4px; }
+.studio-subgroup > summary { cursor: pointer; font-size: .82rem; opacity: .75; padding: 6px 0; }
+.studio-subgroup[open] > summary { margin-bottom: 6px; }
+
+/* Number boxes match the dark editor instead of glaring white. */
+.studio-editor-fields input[type="number"] {
+  background: rgba(255, 255, 255, .06); color: inherit; border: 1px solid rgba(255, 255, 255, .14);
+  border-radius: 8px; padding: 7px 9px; width: 100%; font: inherit; font-size: .85rem;
+}
+.studio-layer-actions { margin: 2px 0 6px; }
+.studio-group .studio-slider-row { grid-template-columns: 84px 1fr 48px; }
+.studio-effect-settings .studio-slider-row { grid-template-columns: 72px 1fr 48px; }
+.studio-group .studio-label { display: block; font-size: .85rem; font-weight: 600; margin: 6px 0 6px; }
+.studio-group .studio-section .hint { margin: 6px 0 0; }
+/* Panels size to their content instead of stretching to the window. */
+.layout { align-items: flex-start; }
+.setup-modal .editor-toolbar { display: flex; justify-content: flex-end; }
+.studio-compare { align-items: start; align-content: start; }

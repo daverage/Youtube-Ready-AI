@@ -62,6 +62,13 @@ def _short(text: str, max_words: int = 7) -> str:
     words = clause.split()
     if len(words) < 2:
         return ""
+    # "The guitar is a solid, high-quality instrument" splits mid noun phrase:
+    # a clause ending in an article, or "a/an/the + one word" before a comma,
+    # is unfinished, so it can't become a title.
+    lowered = [w.lower() for w in words]
+    cut_mid_phrase = len(clause) < len(text.strip().strip(" .")) and len(lowered) >= 2 and lowered[-2] in {"a", "an", "the"}
+    if lowered[-1] in {"a", "an", "the", "is", "are", "of", "and", "with", "to"} or cut_mid_phrase:
+        return ""
     return " ".join(words[:max_words]) if len(words) <= max_words + 2 else ""
 _NUMBER_WORDS = {"a": "1", "an": "1", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6",
                  "seven": "7", "eight": "8", "nine": "9", "ten": "10", "twelve": "12"}
@@ -361,7 +368,9 @@ def generate_titles(
             candidates.append(Candidate(item.title.strip(), STRATEGIES[min(index, 2)], "metadata"))
     if model and call:
         try:
-            raw = call(model, _titles_prompt(source or source_text, brief, facts))
+            from youtube_ready.metadata import invoke
+
+            raw = invoke(call, model, _titles_prompt(source or source_text, brief, facts), temperature=0.8)
             for item in _ModelTitles.model_validate(raw).titles:
                 strategy = item.strategy.lower() if item.strategy.lower() in STRATEGIES else "search"
                 if item.title.strip():

@@ -28,8 +28,13 @@
           <div class="brand-sub">Local video &rarr; complete publishing pack</div>
         </div>
       </div>
-      <span class="badge" id="version-badge">local &middot; offline</span>
-      <button class="ghost-btn small" id="branding-btn" type="button">Branding</button>
+      <div class="topbar-actions">
+        <button class="status-chip" id="setup-chip" type="button" aria-haspopup="dialog">
+          <span class="status-dot" id="setup-chip-dot"></span>
+          <span id="setup-chip-text">Checking setup&hellip;</span>
+        </button>
+        <button class="ghost-btn small" id="branding-btn" type="button">Branding</button>
+      </div>
     </header>
 
     <main class="layout">
@@ -44,29 +49,38 @@
           <p class="dropzone-sub" id="file-name">MP4, MOV, MKV, WAV &mdash; stays on this machine</p>
         </div>
 
+        <div class="setup-banner" id="setup-banner" hidden>
+          <span class="setup-banner-text" id="setup-banner-text"></span>
+          <button class="ghost-btn small" id="setup-banner-btn" type="button">Set up AI</button>
+        </div>
+
         <div class="options">
           <div class="field">
-            <label for="quality">Quality</label>
+            <label for="quality">Transcription quality</label>
             <select id="quality">
-              <option value="fast">Fast (tiny model)</option>
-              <option value="balanced" selected>Balanced (small model)</option>
-              <option value="accurate">Accurate (medium model)</option>
+              <option value="fast">Fast</option>
+              <option value="balanced" selected>Balanced (recommended)</option>
+              <option value="accurate">Most accurate</option>
             </select>
           </div>
           <div class="field">
-            <label for="language">Language <span class="hint">optional</span></label>
-            <input id="language" type="text" placeholder="auto-detect (e.g. en)" />
+            <label for="language">Spoken language <span class="hint">optional</span></label>
+            <input id="language" type="text" placeholder="Detect automatically (or e.g. en)" />
           </div>
-          <div class="field field-row">
+          <div class="field field-wide">
+            <label for="context">What's the video about? <span class="hint">optional, helps titles</span></label>
+            <input id="context" type="text" placeholder="e.g. a review of a smart guitar for gigging musicians" />
+          </div>
+          <div class="field field-row field-wide">
+            <label class="switch">
+              <input type="checkbox" id="ai" checked />
+              <span class="slider"></span>
+              <span class="switch-label">Use local AI for titles &amp; chapters</span>
+            </label>
             <label class="switch">
               <input type="checkbox" id="translate" />
               <span class="slider"></span>
               <span class="switch-label">Translate to English</span>
-            </label>
-            <label class="switch">
-              <input type="checkbox" id="ai" checked />
-              <span class="slider"></span>
-              <span class="switch-label">AI chapters &amp; metadata</span>
             </label>
             <label class="switch" hidden>
               <input type="checkbox" id="thumbnails" checked />
@@ -74,32 +88,34 @@
               <span class="switch-label">Thumbnail ideas</span>
             </label>
           </div>
-          <div class="field" id="backend-field">
-            <label for="metadata-backend">AI runtime</label>
-            <select id="metadata-backend">
-              <option value="ollama" selected>Ollama</option>
-              <option value="mlx">MLX (Apple Silicon)</option>
-            </select>
-          </div>
-          <div class="field" id="model-field">
-            <label for="metadata-model-select">Model <span class="hint" id="model-hint"></span></label>
-            <select id="metadata-model-select">
-              <option value="">Loading models&hellip;</option>
-            </select>
-            <div class="ai-runtime-row">
-              <span class="hint" id="ai-runtime-status"></span>
-              <button class="ghost-btn small" id="ai-start-btn" type="button" hidden>Start AI</button>
+        </div>
+
+        <details class="advanced" id="advanced-options">
+          <summary>Advanced options</summary>
+          <div class="options">
+            <div class="field" id="backend-field">
+              <label for="metadata-backend">AI runtime</label>
+              <select id="metadata-backend">
+                <option value="ollama" selected>Ollama</option>
+                <option value="mlx">MLX in-process (Apple Silicon)</option>
+              </select>
+            </div>
+            <div class="field" id="model-field">
+              <label for="metadata-model-select">Model <span class="hint" id="model-hint"></span></label>
+              <select id="metadata-model-select">
+                <option value="">Loading models&hellip;</option>
+              </select>
+              <div class="ai-runtime-row">
+                <span class="hint" id="ai-runtime-status"></span>
+                <button class="ghost-btn small" id="ai-start-btn" type="button" hidden>Start AI</button>
+              </div>
+            </div>
+            <div class="field field-wide">
+              <label for="output-root">Output folder</label>
+              <input id="output-root" type="text" value="youtube-ready-output" />
             </div>
           </div>
-          <div class="field">
-            <label for="context">Context <span class="hint">optional</span></label>
-            <input id="context" type="text" placeholder="Topic or audience" />
-          </div>
-          <div class="field">
-            <label for="output-root">Output folder</label>
-            <input id="output-root" type="text" value="youtube-ready-output" />
-          </div>
-        </div>
+        </details>
 
         <button id="start-btn" class="primary-btn" disabled>
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>
@@ -222,12 +238,13 @@
 
         <div class="package-panel" id="package-panel">
           <div class="package-panel-header">
-            <h3>Publishing package</h3>
+            <h3>Your YouTube package</h3>
             <span class="results-sub" id="package-panel-count"></span>
           </div>
+          <div class="package-view" id="package-view"></div>
           <ul class="package-checklist" id="package-checklist"></ul>
           <div class="package-panel-actions">
-            <button class="ghost-btn small" id="review-package-btn" type="button">Review package</button>
+            <button class="ghost-btn small" id="review-package-btn" type="button">View raw files</button>
             <button class="ghost-btn small" id="open-folder-btn" type="button">Open output folder</button>
           </div>
         </div>
@@ -257,6 +274,19 @@
         <div class="editor-toolbar">
           <button class="ghost-btn small" id="confirm-cancel-btn" type="button">Cancel</button>
           <button class="primary-btn small" id="confirm-ok-btn" type="button">OK</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-backdrop" id="setup-backdrop" hidden>
+      <div class="modal setup-modal" id="setup-modal" role="dialog" aria-modal="true" aria-labelledby="setup-modal-title">
+        <h2 id="setup-modal-title">Setup</h2>
+        <p class="results-sub" id="setup-summary">Everything runs on this computer. Nothing is uploaded.</p>
+        <ul class="setup-list" id="setup-list"></ul>
+        <progress class="setup-progress" id="setup-progress" max="100" hidden></progress>
+        <p class="hint setup-note" id="setup-note"></p>
+        <div class="editor-toolbar">
+          <button class="primary-btn small" id="setup-done" type="button">Done</button>
         </div>
       </div>
     </div>

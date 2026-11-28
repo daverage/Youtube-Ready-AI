@@ -1264,3 +1264,53 @@ def test_uploads_only_keep_image_extensions():
     assert jobs._image_suffix("photo.PNG") == ".png"
     assert jobs._image_suffix("evil.html") == ".jpg"
     assert jobs._image_suffix(None) == ".jpg"
+
+
+def test_layer_shadow_does_not_wrap_to_opposite_edge():
+    from PIL import Image
+    from youtube_ready.thumbnail_design import _shadow_from
+
+    plate = Image.new("RGBA", (200, 100), (0, 0, 0, 0))
+    plate.paste((255, 255, 255, 255), (0, 80, 200, 100))  # subject touching the bottom edge
+    shadow = _shadow_from(plate).getchannel("A")
+    assert shadow.crop((0, 0, 200, 20)).getextrema()[1] == 0
+
+
+def test_shadow_style_controls_direction_distance_and_colour():
+    from PIL import Image
+
+    from youtube_ready.models import ShadowStyle
+    from youtube_ready.thumbnail_design import cast_shadow
+
+    plate = Image.new("RGBA", (200, 200))
+    plate.paste((255, 255, 255, 255), (90, 90, 110, 110))
+    down = cast_shadow(plate, ShadowStyle(distance=40, angle=90, blur=0, opacity=1, color="#ff0000"))
+    left = cast_shadow(plate, ShadowStyle(distance=40, angle=180, blur=0, opacity=1))
+    assert down.getpixel((100, 140))[3] == 255 and down.getpixel((100, 140))[:3] == (255, 0, 0)
+    assert down.getpixel((100, 60))[3] == 0
+    assert left.getpixel((60, 100))[3] == 255 and left.getpixel((140, 100))[3] == 0
+
+
+def test_glow_size_and_strength_widen_the_halo():
+    from PIL import Image
+
+    from youtube_ready.models import GlowStyle
+    from youtube_ready.thumbnail_design import cast_glow
+
+    plate = Image.new("RGBA", (200, 200))
+    plate.paste((255, 255, 255, 255), (90, 90, 110, 110))
+    small = cast_glow(plate, GlowStyle(size=4, strength=1), (255, 200, 0))
+    large = cast_glow(plate, GlowStyle(size=30, strength=3), (255, 200, 0))
+    assert large.getpixel((100, 135))[3] > small.getpixel((100, 135))[3]
+    assert large.getpixel((100, 100))[:3] == (255, 200, 0)
+
+
+def test_concept_set_gives_each_picture_its_own_headline(design_job):
+    seed = design_job.result.thumbnail_variants.variants[0]
+    seed.overlay_text = "Carbon Fiber"
+    seed.overlay_options = ["Worth £500?", "Gig Ready"]
+    for other in design_job.result.thumbnail_variants.variants[1:]:
+        other.overlay_text = "Carbon Fiber"
+    package = jobs.create_thumbnail_concepts(design_job, "v0")
+    texts = [v.overlay_text for v in package.variants if v.overlay_text]
+    assert len(texts) == len(set(texts)) and texts[0] == "Carbon Fiber"

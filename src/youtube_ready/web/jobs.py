@@ -334,7 +334,7 @@ def _thumbnail_relative_path(path: str | None, output_dir: Path) -> str | None:
     try:
         resolved = Path(path).resolve()
         if resolved.is_relative_to(thumbnails_dir):
-            return str(resolved.relative_to(thumbnails_dir))
+            return resolved.relative_to(thumbnails_dir).as_posix()  # URL path, also on Windows
     except (OSError, ValueError):
         pass
     return Path(path).name
@@ -1277,12 +1277,23 @@ def create_thumbnail_concepts(job: Job, variant_id: str, *, keep_planned_lead: b
     same_title_copy = [v.overlay_text for v in package.variants if v.title == title and v.overlay_text.strip()]
     overlay = next((text.strip() for text in [seed.overlay_text, *same_title_copy, *seed.overlay_options] if text.strip()), "")
     overlay = overlay or _safe_overlay(title)
+    # Each picture gets its own headline from the plan's alternatives, so the
+    # three options read as three ideas rather than one headline three times.
+    def _key(text: str) -> str:
+        return " ".join("".join(ch if ch.isalnum() else " " for ch in text.lower()).split())
+    pool: list[str] = []
+    for text in [overlay, *seed.overlay_options,
+                 *(t for v in package.variants for t in [v.overlay_text, *v.overlay_options])]:
+        if text.strip() and _key(text) not in {_key(t) for t in pool}:
+            pool.append(text.strip())
     concept_frames = _choose_concept_frames(job, package, seed, keep_planned_lead=keep_planned_lead)
     replacement = []
     for index, preset in enumerate(chosen):
         slot = package.variants[index] if index < len(package.variants) else seed.model_copy(deep=True)
         _remember_variant(slot, "Before visual concept set")
-        slot.title, slot.overlay_text = title, "" if preset == "natural" else overlay
+        headline = pool[index] if index < len(pool) else overlay
+        slot.title, slot.overlay_text = title, "" if preset == "natural" else headline
+        slot.overlay_options = [text for text in pool if text != headline][:3]
         frame = concept_frames[index] if index < len(concept_frames) else None
         slot.frame_path, slot.frame_timestamp = (frame.path, frame.timestamp) if frame else (seed.frame_path, seed.frame_timestamp)
         slot.crop = CropBox()

@@ -1134,10 +1134,12 @@ def test_llm_variants_carry_cleaned_overlay_options():
     package = generate_thumbnail_variants(
         sample_transcript(), sample_frames(), model="local-model", call=fake_call, titles=sample_titles()
     )
-    for variant in package.variants:
-        assert variant.overlay_text == "Worth It?"
-        # current text, duplicates and blanks dropped; capped at three
-        assert variant.overlay_options == ["Under $100", "Cheap vs Pro?", "Clear Winner"]
+    # The first option keeps its text; the others swap in an unused alternative
+    # so the three options never share a headline.
+    assert [v.overlay_text for v in package.variants] == ["Worth It?", "Under $100", "Cheap vs Pro?"]
+    # current text, duplicates and blanks dropped; capped at three
+    assert package.variants[0].overlay_options == ["Under $100", "Cheap vs Pro?", "Clear Winner"]
+    assert "Worth It?" in package.variants[1].overlay_options
 
 
 def test_variant_prompt_requires_overlay_from_main_subject():
@@ -1152,3 +1154,20 @@ def test_variant_prompt_requires_overlay_from_main_subject():
     )
     assert "NOT watched the video" in prompts[0]
     assert "Never build it from a passing aside" in prompts[0]
+
+
+def test_three_options_never_share_a_headline_when_alternatives_exist():
+    from youtube_ready.models import ThumbnailVariant
+    from youtube_ready.thumbnails import distinct_overlays
+
+    variants = [
+        ThumbnailVariant(variant_id=f"v{i}", strategy=s, overlay_text="Carbon Fiber", overlay_options=opts)
+        for i, (s, opts) in enumerate([
+            ("search", ["New Pro Model"]),
+            ("browse", ["Carbon Fiber?", "Smart vs. Traditional"]),
+            ("outcome", ["Pro Verdict"]),
+        ])
+    ]
+    distinct_overlays(variants)
+    assert [v.overlay_text for v in variants] == ["Carbon Fiber", "Smart vs. Traditional", "Pro Verdict"]
+    assert "Carbon Fiber" in variants[1].overlay_options

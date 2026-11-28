@@ -205,9 +205,9 @@ Return one small JSON object: {"preset":"natural|editorial|focus|product_hero|pr
 Use normalized 0–1 coordinates for the actual headline rectangle; text_scale ranges 0.6–1.5. Sample actual background, highlight and main lettering colours. Describe the actual composition and typography, not what you think would get clicks.'''
     try:
         if backend == "ollama":
-            import ollama
-            response = ollama.chat(model=model, messages=[{"role": "user", "content": prompt, "images": [str(path)]}], format="json")
-            text = response["message"]["content"]
+            from youtube_ready.metadata import ollama_chat
+            content = ollama_chat(model, [{"role": "user", "content": prompt, "images": [str(path)]}])
+            text = content
         elif backend == "mlx":
             from youtube_ready.metadata import _generate_mlx_vlm, _load_mlx
             kind, bundle = _load_mlx(model)

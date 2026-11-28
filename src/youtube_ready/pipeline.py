@@ -94,7 +94,7 @@ def run_pipeline(
     whisper_model: str | None = None,
     language: str | None = None,
     translate: bool = False,
-    metadata_model: str | None = "qwen2.5:7b-instruct",
+    metadata_model: str | None = "auto",
     metadata_backend: str = "ollama",
     context: str | None = None,
     thumbnails: bool = False,
@@ -107,6 +107,18 @@ def run_pipeline(
     if not video_path.is_file():
         raise FileNotFoundError(f"video not found: {video_path}")
     output_dir = _session_dir(video_path, output_root)
+    if metadata_model is not None:
+        from youtube_ready.hardware import resolve_installed_model
+
+        requested = metadata_model
+        metadata_model = resolve_installed_model(metadata_model, metadata_backend)
+        if metadata_model is None:
+            progress(
+                f"No local {metadata_backend} model found; using the built-in heuristics "
+                "(run `youtube-ready-setup` to download the recommended model)"
+            )
+        elif requested.strip().lower() in ("auto", ""):
+            progress(f"Using local model: {metadata_model}")
 
     transcript = transcribe_video(
         video_path,

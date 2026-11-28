@@ -109,7 +109,7 @@ def test_call_ollama_extracts_json_wrapped_in_prose_or_fences(monkeypatch):
 
     class FakeOllama:
         @staticmethod
-        def chat(*, model, messages, format, options=None):
+        def chat(*, model, messages, format, options=None, **_kwargs):
             captured_options.update(options or {})
             return {"message": {"content": "Sure, here you go:\n```json\n{\"titles\": []}\n```\nHope that helps!"}}
 
@@ -120,6 +120,52 @@ def test_call_ollama_extracts_json_wrapped_in_prose_or_fences(monkeypatch):
     assert result == {"titles": []}
     # Also guards against truncated-JSON failures by asking for enough tokens.
     assert captured_options.get("num_predict", 0) >= 2048
+
+
+def test_ollama_chat_sizes_context_disables_thinking_and_passes_schema(monkeypatch):
+    calls = []
+
+    class FakeOllama:
+        @staticmethod
+        def chat(**kwargs):
+            calls.append(kwargs)
+            return {"message": {"content": '{"chapters": []}'}}
+
+    monkeypatch.setitem(sys.modules, "ollama", FakeOllama)
+    long_prompt = "x" * 40_000  # ~13k tokens: far past Ollama's small default window
+    metadata.invoke(metadata._call_ollama, "m", long_prompt, schema=metadata.LLMChapters, temperature=0.3)
+
+    sent = calls[0]
+    assert sent["think"] is False
+    assert sent["options"]["num_ctx"] >= 40_000 // 3 + sent["options"]["num_predict"]
+    assert sent["options"]["temperature"] == 0.3
+    assert sent["format"]["title"] == "LLMChapters"
+    assert sent["keep_alive"]
+
+
+def test_ollama_chat_retries_without_think_for_servers_that_reject_it(monkeypatch):
+    calls = []
+
+    class FakeOllama:
+        @staticmethod
+        def chat(**kwargs):
+            calls.append(kwargs)
+            if "think" in kwargs:
+                raise RuntimeError('"m" does not support thinking')
+            return {"message": {"content": "{}"}}
+
+    monkeypatch.setitem(sys.modules, "ollama", FakeOllama)
+    assert metadata.ollama_chat("m", [{"role": "user", "content": "hi"}]) == "{}"
+    assert "think" not in calls[-1]
+
+
+def test_invoke_keeps_plain_two_argument_callables_working():
+    assert metadata.invoke(lambda model, prompt: {"ok": prompt}, "m", "p", schema=metadata.LLMChapters) == {"ok": "p"}
+
+
+def test_context_window_buckets():
+    assert metadata.context_window_for(100) == 16384 or metadata.context_window_for(100) == 8192
+    assert metadata.context_window_for(10**7) == metadata.CONTEXT_BUCKETS[-1]
 
 
 def test_llm_tags_are_cleaned_deduped_and_kept_out_of_hashtags():
@@ -256,3 +302,33 @@ def test_title_generator_uses_transcript_facts_and_rejects_bad_titles():
                                " ".join(s.text for s in transcript.segments), brief, [])
     good = next(c for c in ranked if "$999" in c.title)
     assert bait.score < good.score and invented.score < good.score and "may not be supported by the video" in invented.notes
+
+
+def test_thin_metadata_reply_is_retried_once_before_falling_back():
+    from youtube_ready.models import Transcript, TranscriptSegment
+
+    transcript = Transcript(
+        language="en",
+        duration=600,
+        segments=[TranscriptSegment(start=i * 20, end=i * 20 + 15, text=f"The Enya Inspire Pro AL smart guitar part {i} looper speaker carbon.") for i in range(30)],
+    )
+    attempts = {"metadata": 0}
+
+    def call(model, prompt, **kwargs):
+        title = (kwargs.get("schema") or {}).get("title")
+        if title == "LLMMetadata":
+            attempts["metadata"] += 1
+            if attempts["metadata"] == 1:
+                return {"titles": [], "description": ""}  # thin first reply
+            return {
+                "titles": [{"title": "Enya Inspire Pro AL Review: Smart Guitar Tested", "reason": "search"},
+                           {"title": "Is the Enya Inspire Pro AL Worth It?", "reason": "browse"},
+                           {"title": "Enya Inspire Pro AL: Great for Rehearsal", "reason": "outcome"}],
+                "description": "A full review of the Enya Inspire Pro AL.",
+                "hashtags": ["#Enya"], "tags": ["enya inspire pro al"],
+            }
+        return {}
+
+    result = metadata.generate_metadata(transcript, model="m", call=call)
+    assert attempts["metadata"] == 2
+    assert result.source == "llm"

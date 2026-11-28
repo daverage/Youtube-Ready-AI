@@ -11,6 +11,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from youtube_ready.metadata import _backend_call, _extract_json_object
+from youtube_ready.tools import ffmpeg_path, probe_duration
 from youtube_ready.models import (
     AssetRecommendation,
     PackagingBrief,
@@ -81,7 +82,7 @@ def _extract_raw_variants(raw: object) -> list[dict]:
 
 
 def _ffmpeg_available() -> bool:
-    return shutil.which("ffmpeg") is not None
+    return ffmpeg_path() is not None
 
 
 def extract_candidate_frames(
@@ -153,7 +154,7 @@ def _merge_frame_lists(base: list[ThumbnailFrame], extra: list[ThumbnailFrame], 
 def _run_ffmpeg_select(video_path: Path, output_dir: Path, vf: str, max_frames: int, prefix: str) -> list[ThumbnailFrame]:
     pattern = output_dir / f"{prefix}_%03d.jpg"
     command = [
-        "ffmpeg", "-y", "-i", str(video_path), "-vf", f"{vf},showinfo", "-fps_mode", "vfr",
+        ffmpeg_path() or "ffmpeg", "-y", "-i", str(video_path), "-vf", f"{vf},showinfo", "-fps_mode", "vfr",
         "-frames:v", str(max_frames), "-qscale:v", "2", str(pattern),
     ]
     result = subprocess.run(command, capture_output=True, text=True, timeout=600)
@@ -200,17 +201,7 @@ def _extract_at_timestamps(
 
 
 def _probe_duration(video_path: Path) -> float:
-    if not shutil.which("ffprobe"):
-        return 0.0
-    command = [
-        "ffprobe", "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", str(video_path),
-    ]
-    try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=60)
-        return float(result.stdout.strip())
-    except (ValueError, subprocess.SubprocessError):
-        return 0.0
+    return probe_duration(video_path)
 
 
 def _attach_dimensions_and_previews(frames: list[ThumbnailFrame], output_dir: Path) -> None:
@@ -468,7 +459,7 @@ def _extract_burst_frames(
     output_dir.mkdir(parents=True, exist_ok=True)
     pattern = output_dir / f"{prefix}_%03d.jpg"
     command = [
-        "ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", str(video_path), "-t", f"{duration:.3f}",
+        ffmpeg_path() or "ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", str(video_path), "-t", f"{duration:.3f}",
         "-vf", f"fps={fps},scale={MASTER_WIDTH}:-2", "-qscale:v", "2", str(pattern),
     ]
     subprocess.run(command, capture_output=True, text=True, timeout=120)
@@ -928,14 +919,10 @@ def _parse_classification_response(text: str) -> tuple[str, str]:
 
 
 def _classify_thumbnail_asset_with_ollama(path: Path, model: str) -> tuple[str, str] | None:
-    import ollama
+    from youtube_ready.metadata import ollama_chat
 
-    response = ollama.chat(
-        model=model,
-        messages=[{"role": "user", "content": _classification_prompt(), "images": [str(path)]}],
-        format="json",
-    )
-    return _parse_classification_response(response["message"]["content"])
+    content = ollama_chat(model, [{"role": "user", "content": _classification_prompt(), "images": [str(path)]}])
+    return _parse_classification_response(content)
 
 
 def _classify_thumbnail_asset_with_mlx(path: Path, model: str) -> tuple[str, str] | None:
@@ -1298,18 +1285,14 @@ def _ollama_vision_thumbnail_assessment(
     *,
     images: list[str] | None = None,
 ) -> tuple[ThumbnailAssessment | None, ThumbnailCompositionPlan | None, ThumbnailAdvice | None]:
-    import ollama
+    from youtube_ready.metadata import ollama_chat
 
     images = images if images is not None else _vision_asset_paths(variant)
     if not images:
         return None, None, None
     prompt = _vision_assessment_prompt(variant, brief)
-    response = ollama.chat(
-        model=model,
-        messages=[{"role": "user", "content": prompt, "images": images}],
-        format="json",
-    )
-    return _parse_vision_assessment_response(response["message"]["content"])
+    content = ollama_chat(model, [{"role": "user", "content": prompt, "images": images}])
+    return _parse_vision_assessment_response(content)
 
 
 def _mlx_vision_thumbnail_assessment(
@@ -1959,6 +1942,7 @@ def generate_thumbnail_variants(
     _enrich_variants_with_vision(package, model, backend, brief, on_progress=on_progress)
     package = _attach_assistant_fields(package, transcript, brief, preserve_existing=True)
     report("Checking thumbnail plans against the title and transcript")
+    distinct_overlays(package.variants)
     from youtube_ready.thumbnail_design import diversify_presets, make_design
 
     for variant, preset in zip(package.variants, diversify_presets(package.variants)):
@@ -1967,6 +1951,26 @@ def generate_thumbnail_variants(
             variant, brief, transcript=transcript, prohibited_phrases=prohibited_phrases
         )
     return package
+
+
+def distinct_overlays(variants: list[ThumbnailVariant]) -> None:
+    """Three options with the same headline aren't three options: when one repeats
+    an earlier option's text, swap in its first alternative nobody else uses."""
+    def key(text: str) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+    used: set[str] = set()
+    for variant in variants:
+        current = key(variant.overlay_text or "")
+        if current and current in used:
+            replacement = next((option for option in variant.overlay_options
+                                if key(option) and key(option) not in used), None)
+            if replacement:
+                variant.overlay_options = [variant.overlay_text, *[o for o in variant.overlay_options if o != replacement]]
+                variant.overlay_text = replacement
+                current = key(replacement)
+        if current:
+            used.add(current)
 
 
 def variants_to_legacy_package(package: ThumbnailVariantPackage) -> ThumbnailPackage:

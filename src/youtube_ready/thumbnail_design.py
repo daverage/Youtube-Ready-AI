@@ -726,8 +726,12 @@ def _draw_design_text(canvas, variant, protected, font_path, occupancy=None):
         # Tilted text adds energy; rotate the whole block around its centre.
         ink = ink.rotate(design.text_rotation, resample=_Image.Resampling.BICUBIC,
                          center=(x + width / 2, y + height / 2))
+    if design.text_glow:
+        glow = cast_glow(ink, design.text_glow_style, _hex_to_rgb(design.glow_color or design.accent, (255, 219, 69)))
+        canvas.paste(glow, (0, 0), glow)
     if design.text_shadow:
-        shadow = _shadow_from(ink, offset=(max(4, font_size // 14), max(5, font_size // 11)), blur=max(4, font_size // 16), strength=.85)
+        auto = (max(4, font_size // 14) ** 2 + max(5, font_size // 11) ** 2) ** .5
+        shadow = cast_shadow(ink, design.text_shadow_style, auto_distance=auto, auto_blur=max(4, font_size // 16))
         canvas.paste(shadow, (0, 0), shadow)
     canvas.paste(ink, (0, 0), ink)
     smallest = min(size for _, size, _, _ in lines)
@@ -754,10 +758,16 @@ def _draw_design_text(canvas, variant, protected, font_path, occupancy=None):
 def _shadow_from(plate, offset=(10, 14), blur=14, strength=.75, color=(0, 0, 0)):
     from PIL import Image, ImageChops, ImageFilter
 
-    alpha = plate.getchannel("A").filter(ImageFilter.GaussianBlur(blur))
-    alpha = alpha.point(lambda value: round(value * strength))
+    alpha = plate.getchannel("A")
+    if blur > 0:
+        alpha = alpha.filter(ImageFilter.GaussianBlur(blur))
+    alpha = alpha.point(lambda value: min(255, round(value * strength)))
     shadow = Image.new("RGBA", plate.size, (*color, 0))
-    shadow.putalpha(ImageChops.offset(alpha, *offset))
+    # Shift without wrapping: ImageChops.offset wraps around, so a subject
+    # touching the bottom edge used to cast a dark strip along the top.
+    shifted = Image.new("L", plate.size, 0)
+    shifted.paste(alpha, offset)
+    shadow.putalpha(shifted)
     return shadow
 
 
@@ -826,6 +836,27 @@ def _composite_clipped(base, overlay, x, y):
     base.alpha_composite(overlay.crop((left, top, right, bottom)), (x + left, y + top))
 
 
+def cast_shadow(plate, style, *, auto_distance=17.0, auto_blur=14.0):
+    """Drop shadow from a ShadowStyle; distance/blur of None scale with the element."""
+    import math
+
+    from youtube_ready.render import _hex_to_rgb
+
+    distance = auto_distance if style.distance is None else style.distance
+    blur = auto_blur if style.blur is None else style.blur
+    radians = math.radians(style.angle)
+    offset = (round(distance * math.cos(radians)), round(distance * math.sin(radians)))
+    return _shadow_from(plate, offset=offset, blur=blur, strength=style.opacity,
+                        color=_hex_to_rgb(style.color, (0, 0, 0)))
+
+
+def cast_glow(plate, style, fallback_color):
+    from youtube_ready.render import _hex_to_rgb
+
+    color = _hex_to_rgb(style.color, fallback_color) if style.color else fallback_color
+    return _shadow_from(plate, offset=(0, 0), blur=style.size, strength=style.strength, color=color)
+
+
 def apply_layer_effects(plate, layer, accent):
     """Shadow, glow and opacity — the same effect stack for every image layer."""
     from PIL import Image
@@ -834,9 +865,9 @@ def apply_layer_effects(plate, layer, accent):
         return plate
     result = Image.new("RGBA", plate.size)
     if layer.glow:
-        result.alpha_composite(_shadow_from(plate, offset=(0, 0), blur=22, strength=1, color=accent))
+        result.alpha_composite(cast_glow(plate, layer.glow_style, accent))
     if layer.shadow:
-        result.alpha_composite(_shadow_from(plate))
+        result.alpha_composite(cast_shadow(plate, layer.shadow_style))
     result.alpha_composite(plate)
     if layer.opacity < 1:
         result.putalpha(result.getchannel("A").point(lambda value: round(value * layer.opacity)))

@@ -15,11 +15,14 @@ dependencies = [
     "ollama>=0.3",
     "pydantic>=2.6",
     "Pillow>=10.0",
+    # Bundled static FFmpeg so thumbnails work without a separate install.
+    "imageio-ffmpeg>=0.5",
 ]
 
 [project.scripts]
 youtube-ready = "youtube_ready.cli:main"
 youtube-ready-web = "youtube_ready.web.server:cli_main"
+youtube-ready-setup = "youtube_ready.cli:setup_main"
 
 [project.optional-dependencies]
 dev = [
@@ -34,6 +37,7 @@ web = [
 mlx = [
     "mlx-lm>=0.19; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "mlx-vlm>=0.1; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "mlx-whisper>=0.4; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "huggingface-hub>=0.23",
 ]
 thumbnails = [

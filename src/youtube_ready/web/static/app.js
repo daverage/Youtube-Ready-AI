@@ -13,8 +13,22 @@
   const aiRuntimeStatus = document.getElementById("ai-runtime-status");
   const aiStartBtn = document.getElementById("ai-start-btn");
 
+  const setupChip = document.getElementById("setup-chip");
+  const setupChipDot = document.getElementById("setup-chip-dot");
+  const setupChipText = document.getElementById("setup-chip-text");
+  const setupBanner = document.getElementById("setup-banner");
+  const setupBannerText = document.getElementById("setup-banner-text");
+  const setupBannerBtn = document.getElementById("setup-banner-btn");
+  const setupBackdrop = document.getElementById("setup-backdrop");
+  const setupList = document.getElementById("setup-list");
+  const setupSummary = document.getElementById("setup-summary");
+  const setupNote = document.getElementById("setup-note");
+  const setupProgress = document.getElementById("setup-progress");
+  const setupDone = document.getElementById("setup-done");
+
   let modelsRequestToken = 0;
   let modelsAvailable = false;
+  let pendingPull = null;
 
   // Local caches often hold non-chat models too (Whisper transcription models,
   // embedding/TTS models); never auto-select one of those as the metadata model.
@@ -62,6 +76,12 @@
       }
       modelSelect.value = pickDefaultModel(models);
       modelSelect.title = modelSelect.value;
+      // "Auto" lets the server pick the best installed model for this machine.
+      const auto = document.createElement("option");
+      auto.value = "auto";
+      auto.textContent = "Auto (best for this computer)";
+      modelSelect.insertBefore(auto, modelSelect.firstChild);
+      modelSelect.value = "auto";
       modelHint.textContent = `${models.length} found`;
       aiRuntimeStatus.textContent = runtime?.message || "AI runtime ready.";
     } else {
@@ -78,7 +98,201 @@
       aiRuntimeStatus.textContent = runtime?.message || error || "AI runtime is not ready.";
       aiStartBtn.hidden = false;
     }
+    refreshSetup(backend, token);
   }
+
+  // --- Setup: one checklist for everything the app needs -----------------
+  // Each row is either done, or offers the single action that completes it.
+  let setupState = null;
+  let setupPoll = null;
+
+  function setupRow({ ok, warn, title, detail, action }) {
+    const li = document.createElement("li");
+    li.className = `setup-row ${ok ? "is-ok" : warn ? "is-warn" : "is-todo"}`;
+    const mark = document.createElement("span");
+    mark.className = "setup-mark";
+    mark.setAttribute("aria-hidden", "true");
+    mark.textContent = ok ? "✓" : warn ? "!" : "•";
+    const body = document.createElement("div");
+    body.className = "setup-body";
+    const h = document.createElement("div");
+    h.className = "setup-title";
+    h.textContent = title;
+    const d = document.createElement("div");
+    d.className = "setup-detail";
+    d.textContent = detail;
+    body.append(h, d);
+    li.append(mark, body);
+    if (action) li.append(action);
+    return li;
+  }
+
+  function setupButton(label, onClick, { primary = false, disabled = false } = {}) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = primary ? "primary-btn small" : "ghost-btn small";
+    button.textContent = label;
+    button.disabled = disabled;
+    button.addEventListener("click", onClick);
+    return button;
+  }
+
+  function renderSetup(data) {
+    setupState = data;
+    const rec = data.recommendation || {};
+    const backend = rec.backend || "ollama";
+    const busy = data.pull?.status === "running" || data.install?.status === "running";
+    setupList.innerHTML = "";
+
+    setupList.append(setupRow({
+      ok: true,
+      title: "Transcription",
+      detail: `Whisper runs on the ${data.transcription?.label || "CPU"}.`,
+    }));
+    setupList.append(setupRow({
+      ok: data.ffmpeg?.available,
+      warn: !data.ffmpeg?.available,
+      title: "Video frames (FFmpeg)",
+      detail: data.ffmpeg?.available
+        ? `Ready (${data.ffmpeg.source === "bundled" ? "bundled with the app" : "installed on this computer"}).`
+        : "Not found, so thumbnail frames are skipped. Re-run the launcher to reinstall dependencies.",
+    }));
+
+    if (backend === "ollama") {
+      let action = null;
+      if (!data.ollama_installed) {
+        action = data.ollama_auto_install
+          ? setupButton("Install Ollama", installOllama, { primary: true, disabled: busy })
+          : Object.assign(document.createElement("a"), {
+              className: "primary-btn small", href: data.install_hint.url, target: "_blank", rel: "noopener", textContent: "Download Ollama",
+            });
+      } else if (!data.ollama_running) {
+        action = setupButton("Start", async () => { await fetch("/api/ai/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ backend: "ollama" }) }); refreshModels(); });
+      }
+      setupList.append(setupRow({
+        ok: data.ollama_installed && data.ollama_running,
+        title: "AI runtime (Ollama)",
+        detail: !data.ollama_installed
+          ? `Free, runs locally. ${data.ollama_auto_install ? "Installs in one click." : data.install_hint.text}`
+          : data.ollama_running ? "Installed and running." : "Installed but not running.",
+        action,
+      }));
+    }
+
+    const modelReady = data.recommended_installed;
+    setupList.append(setupRow({
+      ok: modelReady,
+      warn: !modelReady && !!data.auto_model,
+      title: `AI model: ${rec.label || "recommended"}`,
+      detail: modelReady
+        ? `${rec.model} is installed. ${rec.reason}`
+        : `${rec.model}, about ${rec.download_gb} GB. ${rec.reason}${data.auto_model ? ` Until it's downloaded, Auto uses ${data.auto_model}.` : ""}`,
+      action: modelReady ? null : setupButton(`Download`, () => pullModel(rec.model), {
+        primary: true,
+        disabled: busy || (backend === "ollama" && !data.ollama_installed),
+      }),
+    }));
+
+    const aiReady = !!data.auto_model;
+    const fullyReady = aiReady && modelReady && data.ffmpeg?.available;
+    setupSummary.textContent = fullyReady
+      ? "All set. Everything runs on this computer and nothing is uploaded."
+      : "Without the AI parts you still get a complete pack: titles, chapters and descriptions come from built-in rules instead.";
+
+    setupChip.classList.toggle("is-ready", aiReady);
+    setupChip.classList.toggle("is-todo", !aiReady);
+    setupChipText.textContent = aiReady ? `AI ready · ${prettyModel(data.auto_model)}` : "Set up AI";
+    const showBanner = !aiReady && aiToggle.checked;
+    setupBanner.hidden = !showBanner;
+    if (showBanner) setupBannerText.textContent = "Local AI isn't set up yet. You'll still get a complete pack using built-in rules.";
+
+    const job = data.pull?.status === "running" ? data.pull : data.install?.status === "running" ? data.install : null;
+    setupProgress.hidden = !job;
+    if (job) {
+      if (job.percent != null) setupProgress.value = job.percent;
+      else setupProgress.removeAttribute("value");
+      setupNote.textContent = `${job.message}${job.percent != null ? ` · ${job.percent}%` : ""}`;
+      watchSetup();
+    } else {
+      const failed = [data.pull, data.install].find((j) => j?.status === "error");
+      setupNote.textContent = failed ? failed.message : "";
+    }
+  }
+
+  function prettyModel(name) {
+    const tier = /31b/i.test(name) ? "31B" : /26b/i.test(name) ? "26B" : /12b/i.test(name) ? "12B" : /e4b/i.test(name) ? "E4B" : /e2b/i.test(name) ? "E2B" : null;
+    if (/gemma[-_]?4/i.test(name) && tier) return `Gemma 4 ${tier}${/mlx/i.test(name) ? " (MLX)" : ""}`;
+    return name.split("/").pop();
+  }
+
+  async function refreshSetup(backend = backendSelect.value, token = modelsRequestToken) {
+    try {
+      const response = await fetch(`/api/ai/setup?${new URLSearchParams({ backend })}`);
+      const data = await response.json();
+      if (token !== modelsRequestToken) return;
+      renderSetup(data);
+      if (data.auto_model) modelHint.textContent = `Auto = ${data.auto_model}`;
+    } catch {
+      setupChipText.textContent = "Setup";
+    }
+  }
+
+  async function postJSON(url, body) {
+    const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
+    return data;
+  }
+
+  async function pullModel(model) {
+    try {
+      await postJSON("/api/ai/pull", { backend: backendSelect.value, model });
+    } catch (err) {
+      setupNote.textContent = `Download failed to start (${err.message || err}).`;
+    }
+    refreshSetup();
+  }
+
+  async function installOllama() {
+    try {
+      await postJSON("/api/ai/install");
+    } catch (err) {
+      setupNote.textContent = `Install failed to start (${err.message || err}).`;
+    }
+    refreshSetup();
+  }
+
+  function watchSetup() {
+    if (setupPoll) return;
+    setupPoll = setInterval(async () => {
+      const [pull, install] = await Promise.all([
+        fetch("/api/ai/pull").then((r) => r.json()).catch(() => null),
+        fetch("/api/ai/install").then((r) => r.json()).catch(() => null),
+      ]);
+      if (pull?.status === "running" || install?.status === "running") {
+        if (setupState) renderSetup({ ...setupState, pull, install });
+        return;
+      }
+      clearInterval(setupPoll);
+      setupPoll = null;
+      refreshModels();
+    }, 1000);
+  }
+
+  function openSetup() {
+    setupBackdrop.hidden = false;
+    setupDone.focus();
+    refreshSetup();
+  }
+  function closeSetup() {
+    setupBackdrop.hidden = true;
+    setupChip.focus();
+  }
+  setupChip.addEventListener("click", openSetup);
+  setupBannerBtn.addEventListener("click", openSetup);
+  setupDone.addEventListener("click", closeSetup);
+  setupBackdrop.addEventListener("click", (event) => { if (event.target === setupBackdrop) closeSetup(); });
+  document.addEventListener("keydown", (event) => { if (event.key === "Escape" && !setupBackdrop.hidden) closeSetup(); });
 
   modelSelect.addEventListener("change", () => {
     modelSelect.title = modelSelect.value;
@@ -179,7 +393,7 @@
     "thumbnail_ideas.json",
     "thumbnail_variants.json",
   ]);
-  const THUMBNAILS_TAB = "\u{1F5BC} Thumbnail Studio";
+  const THUMBNAILS_TAB = "Thumbnail Studio";
 
   function showPanel(panel) {
     for (const el of [uploadPanel, progressPanel, resultsPanel, errorPanel]) {
@@ -247,10 +461,10 @@
       // Browsers can't reveal a local folder from a web page — the closest useful
       // action here is putting the output path on the clipboard for the user to paste.
       try {
-        await navigator.clipboard.writeText(resultsPath.textContent || "");
+        await navigator.clipboard.writeText(resultsPath.dataset.path || resultsPath.textContent || "");
         openFolderBtn.textContent = "Path copied";
       } catch {
-        openFolderBtn.textContent = resultsPath.textContent || "Copy failed";
+        openFolderBtn.textContent = resultsPath.dataset.path || "Copy failed";
       }
       setTimeout(() => (openFolderBtn.textContent = "Open output folder"), 2000);
     });
@@ -302,6 +516,8 @@
     for (const field of [modelField, backendField]) field.style.opacity = enabled ? "1" : "0.4";
     modelSelect.disabled = !enabled;
     backendSelect.disabled = !enabled;
+    if (!enabled) setupBanner.hidden = true;
+    else if (setupState) renderSetup(setupState);
   }
 
   aiToggle.addEventListener("change", () => {
@@ -527,7 +743,7 @@
 
   // --- Results ------------------------------------------------------
 
-  const PREVIEW_TAB = "▶ Preview & edit subtitles";
+  const PREVIEW_TAB = "Preview & edit subtitles";
 
   let currentThumbnails = null;
   let currentThumbnailVariants = null;
@@ -602,8 +818,117 @@
     }
   }
 
+  // Copy-ready cards for what actually goes into YouTube Studio.
+  function chapterTime(seconds) {
+    const s = Math.floor(seconds);
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = String(s % 60).padStart(2, "0");
+    return h ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
+  }
+
+  function packageCard(title, text, { body, wide = false } = {}) {
+    const card = document.createElement("section");
+    card.className = `package-card${wide ? " wide" : ""}`;
+    const head = document.createElement("div");
+    head.className = "package-card-head";
+    const h = document.createElement("h4");
+    h.textContent = title;
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.className = "ghost-btn small";
+    copy.textContent = "Copy";
+    copy.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(text);
+        copy.textContent = "Copied";
+      } catch {
+        copy.textContent = "Copy failed";
+      }
+      setTimeout(() => { copy.textContent = "Copy"; }, 1500);
+    });
+    head.append(h, copy);
+    card.append(head, body);
+    return card;
+  }
+
+  async function renderPackageView(files) {
+    const view = document.getElementById("package-view");
+    if (!view) return;
+    view.innerHTML = "";
+    if (!currentJobId || !files.includes("youtube_metadata.json")) return;
+    let meta;
+    try {
+      meta = await (await fetch(`/api/jobs/${currentJobId}/files/youtube_metadata.json`)).json();
+    } catch {
+      return;
+    }
+    const titles = (meta.titles || []).map((t) => t.title).filter(Boolean);
+    if (titles.length) {
+      const list = document.createElement("ol");
+      list.className = "package-titles";
+      for (const t of meta.titles) {
+        const li = document.createElement("li");
+        const strong = document.createElement("strong");
+        strong.textContent = t.title;
+        const why = document.createElement("span");
+        why.className = "hint";
+        why.textContent = t.reason || "";
+        li.append(strong, why);
+        list.append(li);
+      }
+      view.append(packageCard("Title ideas", titles[0], { body: list, wide: true }));
+    }
+    const chapters = (meta.chapters || []).map((c) => `${chapterTime(c.start)} ${c.title}`).join("\n");
+    const description = [meta.description || "", (meta.hashtags || []).join(" "), chapters].filter(Boolean).join("\n\n");
+    if (meta.description) {
+      const p = document.createElement("p");
+      p.className = "package-text";
+      p.textContent = meta.description;
+      view.append(packageCard("Description (with hashtags & chapters)", description, { body: p, wide: true }));
+    }
+    if (chapters) {
+      const pre = document.createElement("pre");
+      pre.className = "package-text package-chapters";
+      pre.textContent = chapters;
+      view.append(packageCard("Chapters", chapters, { body: pre }));
+    } else if (meta.chapters_note) {
+      const p = document.createElement("p");
+      p.className = "hint";
+      p.textContent = meta.chapters_note;
+      view.append(packageCard("Chapters", "", { body: p }));
+    }
+    const chips = (items, cls) => {
+      const wrap = document.createElement("div");
+      wrap.className = "package-chips";
+      for (const item of items) {
+        const chip = document.createElement("span");
+        chip.className = `package-chip ${cls}`;
+        chip.textContent = item;
+        wrap.append(chip);
+      }
+      return wrap;
+    };
+    if ((meta.tags || []).length || (meta.hashtags || []).length) {
+      const wrap = document.createElement("div");
+      wrap.append(chips(meta.hashtags || [], "hashtag"), chips(meta.tags || [], "tag"));
+      view.append(packageCard("Hashtags & tags", (meta.tags || []).join(", "), { body: wrap }));
+    }
+    const source = document.createElement("p");
+    source.className = "hint package-source";
+    source.textContent = meta.source === "llm"
+      ? `Written by ${meta.model} on this computer.`
+      : `Written with built-in rules${meta.fallback_reason ? ` (${meta.fallback_reason})` : ""}.`;
+    view.append(source);
+  }
+
   function showResults(outputDir, files, thumbnails, thumbnailVariants, aiRuntime = null) {
-    resultsPath.textContent = outputDir;
+    // Show the folder name; the full path is on hover and is what "Open output folder" copies.
+    const folderName = String(outputDir).split(/[\\/]/).filter(Boolean).pop() || outputDir;
+    resultsPath.textContent = `Saved to ${folderName}`;
+    resultsPath.title = outputDir;
+    resultsPath.dataset.path = outputDir;
+    // The numbered workflow steps already switch between these two views,
+    // so the duplicate tab bar stays hidden (selectTab still drives it).
+    tabsEl.hidden = true;
     currentThumbnails = thumbnails || null;
     currentThumbnailVariants = thumbnailVariants || null;
     currentAiRuntime = aiRuntime || currentAiRuntime;
@@ -641,6 +966,7 @@
     });
 
     renderPackageChecklist(visible);
+    renderPackageView(visible);
     showPanel(resultsPanel);
   }
 
@@ -2011,18 +2337,16 @@
         }));
       }
     } else if (tool === "text") {
-      panel.append(buildTextSection(variant, status), buildTextEffects(variant, status), buildTextAppearance(variant, status), buildStyleSection(variant, status));
+      panel.append(buildTextSection(variant, status), buildTextAppearance(variant, status), buildTextEffects(variant, status));
     } else if (tool === "style") {
       panel.append(buildCompositionControls(variant, status, "templates"), buildStyleReferenceSection(variant, status));
     } else if (tool === "cutout") {
       panel.append(buildCutoutPanel(variant, viewKey, status));
     } else if (tool === "layers") {
-      panel.append(buildCompositionControls(variant, status, "layers"));
+      // Effects -> transform -> colour & light -> source & crop: most-used first.
       const selected = variant.design?.layers.find(layer => layer.layer_id === studioLayerSelection.get(viewKey));
-      if (selected) {
-        panel.prepend(buildLayerEffects(variant, selected, status));
-        panel.append(buildImageAdjustments(variant, status, selected.layer_id));
-      }
+      if (selected) panel.append(buildLayerEffects(variant, selected, status), buildImageAdjustments(variant, status, selected.layer_id));
+      panel.append(buildCompositionControls(variant, status, "layers"));
     } else if (tool === "finish") {
       panel.append(buildTitleSection(variant, status), buildDesignReview(variant), buildFeedbackDisclosure(variant, status), buildVersionHistory(variant, status));
     }
@@ -3922,71 +4246,125 @@
 
   // The same effect stack for every image layer: cutout, outline, shadow, glow,
   // opacity, plus duplicate-as-cutout and mask refinement.
+  // Collapsible inspector group; open/closed state survives re-renders.
+  const studioGroupState = new Map();
+  function studioGroup(title, key, children, {open = true} = {}) {
+    const group = el("details", "studio-group");
+    group.open = studioGroupState.has(key) ? studioGroupState.get(key) : open;
+    group.dataset.group = key;
+    group.addEventListener("toggle", () => studioGroupState.set(key, group.open));
+    const summary = el("summary", "studio-group-title", title);
+    const body = el("div", "studio-group-body");
+    body.append(...children.filter(Boolean));
+    group.append(summary, body);
+    return group;
+  }
+
+  function studioColourInput(label, value, id, onChange) {
+    const row = el("label", "studio-colour-row");
+    const input = el("input");
+    input.type = "color";
+    input.value = value;
+    input.id = id;
+    bindLiveAdjustment(input, () => onChange(input.value));
+    row.append(el("span", null, label), input);
+    return row;
+  }
+
+  // One effect: a switch, and its settings directly underneath while it's on.
+  function studioEffect(label, on, id, toggle, settings) {
+    const block = el("div", `studio-effect${on ? " is-on" : ""}`);
+    block.append(studioSwitch(label, on, toggle, id));
+    if (on && settings?.length) {
+      const body = el("div", "studio-effect-settings");
+      body.append(...settings);
+      block.append(body);
+    }
+    return block;
+  }
+
+  // Shared shadow / glow settings for layers and the headline.
+  function shadowSettings(style, idPrefix, saveStyle, autoDistance, autoBlur, defaultOpacity = .75) {
+    const s = {color: "#000000", opacity: defaultOpacity, blur: null, distance: null, angle: 55, ...(style || {})};
+    return [
+      studioColourInput("Colour", s.color, `${idPrefix}-colour`, value => saveStyle({...s, color: value})),
+      studioSlider("Opacity", `${idPrefix}-opacity`, 0, 100, 5, Math.round(s.opacity * 100), "%", value => saveStyle({...s, opacity: value / 100})),
+      studioSlider("Softness", `${idPrefix}-blur`, 0, 60, 1, Math.round(s.blur ?? autoBlur), "px", value => saveStyle({...s, blur: value})),
+      studioSlider("Distance", `${idPrefix}-distance`, 0, 80, 1, Math.round(s.distance ?? autoDistance), "px", value => saveStyle({...s, distance: value})),
+      studioSlider("Angle", `${idPrefix}-angle`, -180, 180, 5, Math.round(s.angle), "°", value => saveStyle({...s, angle: value})),
+    ];
+  }
+
+  function glowSettings(style, idPrefix, saveStyle, fallbackColour) {
+    const g = {color: "", size: 22, strength: 1, ...(style || {})};
+    return [
+      studioColourInput("Colour", g.color || fallbackColour, `${idPrefix}-colour`, value => saveStyle({...g, color: value})),
+      studioSlider("Size", `${idPrefix}-size`, 2, 80, 1, Math.round(g.size), "px", value => saveStyle({...g, size: value})),
+      studioSlider("Strength", `${idPrefix}-strength`, 20, 300, 10, Math.round(g.strength * 100), "%", value => saveStyle({...g, strength: value / 100})),
+    ];
+  }
+
   function buildLayerEffects(variant, layer, status) {
     const section = el("section", "studio-section studio-layer-effects");
     const save = changes => saveVariantEdit(variant.variant_id, {design: {...variant.design,
       layers: variant.design.layers.map(item => item.layer_id === layer.layer_id ? {...item, ...changes} : item)}}, status);
     const saveDesign = changes => saveVariantEdit(variant.variant_id, {design: {...variant.design, ...changes}}, status);
-    const swatch = (label, value, id, onChange) => {
-      const input = el("input");
-      input.type = "color";
-      input.value = value;
-      input.id = id;
-      input.setAttribute("aria-label", label);
-      bindLiveAdjustment(input, () => onChange(input.value));
-      return input;
-    };
-    // Appearance: each effect with its own settings right beside it.
-    section.append(el("h4", "studio-subheading", "Appearance"));
-    const effect = (label, on, id, toggle, extra) => {
-      const row = el("div", "studio-effect-row");
-      row.append(studioSwitch(label, on, toggle, id));
-      if (on && extra) row.append(...extra);
-      section.append(row);
-    };
-    effect("Outline", layer.outline, `studio-fx-outline-${layer.layer_id}`, value => save({outline: value}),
-      [swatch("Outline colour (all cutouts)", variant.design.outline_color || "#ffffff", "studio-outline-colour",
-        value => saveDesign({outline_color: value}))]);
-    if (layer.outline) section.append(studioSlider("Thickness", "studio-outline-width", 1, 16, 1, variant.design.outline_width ?? 5, "px",
-      value => saveDesign({outline_width: value})));
-    effect("Shadow", layer.shadow, `studio-fx-shadow-${layer.layer_id}`, value => save({shadow: value}));
-    effect("Glow", layer.glow, `studio-fx-glow-${layer.layer_id}`, value => save({glow: value}),
-      [swatch("Glow colour", variant.design.glow_color || variant.design.accent || "#ffd21f", "studio-glow-colour",
-        value => saveDesign({glow_color: value}))]);
-    section.append(el("h4", "studio-subheading", "Transform"));
-    section.append(studioSlider("Opacity", `studio-fx-opacity-${layer.layer_id}`, 10, 100, 5, Math.round((layer.opacity ?? 1) * 100), "%",
-      value => save({opacity: value / 100})), studioSlider("Rotate", `studio-fx-rotation-${layer.layer_id}`, -45, 45, 1, layer.rotation || 0, "°",
-      value => save({rotation: value})));
-    const actions = el("div", "studio-actions");
-    const tools = ghostButton(layer.cutout ? "Cutout tools…" : "Cut out this layer…", () => {
+    const glowFallback = variant.design.glow_color || variant.design.accent || "#ffd21f";
+
+    // Layer actions first, so they're never buried under settings.
+    const actions = el("div", "studio-actions studio-layer-actions");
+    const tools = ghostButton(layer.cutout ? "Refine cutout…" : "Cut out…", () => {
       studioLayerSelection.set(`${currentJobId}:${variant.variant_id}`, layer.layer_id);
       activeStudioPanel = "cutout";
       renderThumbnailStudio();
-    }, "Cutting out, mask refinement and the outline style all live in the Cutout tab");
+    }, "Cutting out and mask refinement live in the Cutout tab");
     tools.id = `studio-fx-cutout-tools-${layer.layer_id}`;
-    actions.append(tools);
     const remove = ghostButton("Delete layer", () => saveVariantEdit(variant.variant_id, {design: {...variant.design,
       layers: variant.design.layers.filter(item => item.layer_id !== layer.layer_id)}}, status));
     remove.classList.add("danger");
     remove.id = `studio-fx-delete-${layer.layer_id}`;
-    actions.append(remove);
+    actions.append(tools, remove);
     section.append(actions);
+
+    const effects = [
+      studioEffect("Outline", layer.outline, `studio-fx-outline-${layer.layer_id}`, value => save({outline: value}), [
+        studioColourInput("Colour (all cutouts)", variant.design.outline_color || "#ffffff", "studio-outline-colour", value => saveDesign({outline_color: value})),
+        studioSlider("Thickness", "studio-outline-width", 1, 16, 1, variant.design.outline_width ?? 5, "px", value => saveDesign({outline_width: value})),
+      ]),
+      studioEffect("Drop shadow", layer.shadow, `studio-fx-shadow-${layer.layer_id}`, value => save({shadow: value}),
+        shadowSettings(layer.shadow_style, `studio-fx-shadow-${layer.layer_id}`, style => save({shadow_style: style}), 17, 14)),
+      studioEffect("Glow", layer.glow, `studio-fx-glow-${layer.layer_id}`, value => save({glow: value}),
+        glowSettings(layer.glow_style, `studio-fx-glow-${layer.layer_id}`, style => save({glow_style: style}), glowFallback)),
+    ];
+    section.append(studioGroup("Effects", "layer-effects", effects));
+    section.append(studioGroup("Transform", "layer-transform", [
+      studioSlider("Opacity", `studio-fx-opacity-${layer.layer_id}`, 10, 100, 5, Math.round((layer.opacity ?? 1) * 100), "%", value => save({opacity: value / 100})),
+      studioSlider("Rotate", `studio-fx-rotation-${layer.layer_id}`, -45, 45, 1, layer.rotation || 0, "°", value => save({rotation: value})),
+    ]));
     return section;
   }
 
   function buildTextEffects(variant, status) {
     const section = el("section", "studio-section studio-text-effects");
     if (!variant.design) return section;
-    section.append(el("h4", "studio-subheading", "Effects"));
+    const design = variant.design;
     const save = changes => saveVariantEdit(variant.variant_id, {design: {...variant.design, ...changes}}, status);
-    const toggles = el("div", "studio-switches");
-    toggles.append(
-      studioSwitch("Gradient on highlighted words", variant.design.text_gradient, value => save({text_gradient: value}), "studio-text-gradient"),
-      studioSwitch("Drop shadow", variant.design.text_shadow, value => save({text_shadow: value}), "studio-text-shadow"),
-      studioSwitch("Underline swoosh", variant.design.text_underline, value => save({text_underline: value}), "studio-text-underline"),
-      studioSwitch("Small set-up, big punchline", variant.design.text_hierarchy, value => save({text_hierarchy: value}), "studio-text-hierarchy"));
-    section.append(toggles, studioSlider("Tilt", "studio-text-rotation", -15, 15, 1, variant.design.text_rotation || 0, "°",
-      value => save({text_rotation: value})));
+    const glowFallback = design.glow_color || design.accent || "#ffd21f";
+    const hasEmphasis = (design.text_emphasis || []).length > 0;
+    const effects = [
+      studioSwitch("Gradient on highlighted words", design.text_gradient, value => save({text_gradient: value}), "studio-text-gradient"),
+      studioSwitch("Underline swoosh", design.text_underline, value => save({text_underline: value}), "studio-text-underline"),
+      studioSwitch("Small set-up, big punchline", design.text_hierarchy, value => save({text_hierarchy: value}), "studio-text-hierarchy"),
+      // Only meaningful when no words are highlighted (highlights replace it).
+      hasEmphasis ? null : studioSwitch("Accent the first line",
+        design.text_accent_first_line ?? !("text_color" in (design.reference_style || {})),
+        value => save({text_accent_first_line: value}), "studio-text-accent-first"),
+      studioEffect("Drop shadow", design.text_shadow, "studio-text-shadow", value => save({text_shadow: value}),
+        shadowSettings(design.text_shadow_style, "studio-text-shadow", style => save({text_shadow_style: style}), 12, 8, .85)),
+      studioEffect("Glow", design.text_glow, "studio-text-glow", value => save({text_glow: value}),
+        glowSettings(design.text_glow_style, "studio-text-glow", style => save({text_glow_style: style}), glowFallback)),
+    ];
+    section.append(studioGroup("Effects", "text-effects", effects));
     return section;
   }
 
@@ -4047,11 +4425,14 @@
   function buildTextAppearance(variant, status) {
     const controls = el("div", "studio-control-stack");
     if (!variant.design) return controls;
+    const styleBox = el("div", "studio-control-stack");
+    const colourBox = el("div", "studio-swatch-grid");
+    const sizeBox = el("div", "studio-control-stack");
     const save = changes => saveVariantEdit(variant.variant_id, {design: {...variant.design, ...changes}}, status);
     const field = (label, input) => {
       const row = el("label", "studio-control-label", label);
       row.append(input);
-      controls.append(row);
+      styleBox.append(row);
     };
     const selectField = (key, label, options, selected) => {
       const select = studioSelect(label, options, selected);
@@ -4099,33 +4480,30 @@
     selectField("text_case", "Letter case", [["original", "Original case"], ["uppercase", "Uppercase"]], variant.design.text_case);
     selectField("text_style", "Text treatment", [["outline", "Outline"], ["banner", "Colour blocks"], ["panel", "Dark strips"], ["plain", "Plain"]], variant.design.text_style);
     selectField("text_align", "Alignment", [["left", "Left"], ["center", "Centre"], ["right", "Right"]], variant.design.text_align || "left");
-    const colours = el("div", "studio-actions");
+    const colours = colourBox;
     for (const [key, label, fallback] of [["text_color", "Text", "#ffffff"], ["accent", "Highlight", "#ffdb45"],
       ["accent_2", "Gradient end", "#ff7a00"], ["text_outline_color", "Outline", "#07090d"], ["text_panel_color", "Blocks", "#000000"]]) {
       const input = el("input");
       input.type = "color";
       input.value = variant.design[key] || fallback;
       bindLiveAdjustment(input, () => save({[key]: input.value}));
-      const row = el("label", "studio-colour", label);
-      row.append(input);
+      const row = el("label", "studio-colour-row");
+      row.append(el("span", null, label), input);
       colours.append(row);
     }
-    controls.append(colours);
     const checkbox = (label, checked, change) => {
       const input = el("input");
       input.type = "checkbox";
       input.checked = checked;
       input.addEventListener("change", () => change(input.checked));
-      const row = el("label", "studio-inline-checkbox");
-      row.append(input, document.createTextNode(label));
-      controls.append(row);
+      const row = el("label", "studio-switch");
+      row.append(input, el("span", null, label));
+      sizeBox.append(row);
       return input;
     };
-    checkbox("Accent the first line", variant.design.text_accent_first_line ?? !("text_color" in (variant.design.reference_style || {})),
-      checked => save({text_accent_first_line: checked}));
     for (const [key, label, min, max, step, fallback] of [
       ["text_scale", "Text size", .6, 1.5, .05, 1],
-      ["text_outline_width", "Outline thickness (px)", 0, 24, 1, 4],
+      ["text_outline_width", "Outline", 0, 24, 1, 4],
       ["text_line_spacing", "Line spacing", .8, 2, .05, 1.18],
     ]) {
       const input = el("input");
@@ -4134,10 +4512,12 @@
       const value = el("output", null, variant.design[key] == null && key === "text_outline_width" ? "Auto" : input.value);
       input.addEventListener("input", () => { value.textContent = input.value; });
       bindLiveAdjustment(input, () => save({[key]: Number(input.value)}));
-      const row = el("label", "studio-treatment-slider", label);
-      row.append(input, value);
-      controls.append(row);
+      const row = el("label", "studio-slider-row");
+      row.append(el("span", null, label), input, value);
+      sizeBox.append(row);
     }
+    sizeBox.append(studioSlider("Tilt", "studio-text-rotation", -15, 15, 1, variant.design.text_rotation || 0, "°",
+      value => save({text_rotation: value})));
     const autoPlacement = checkbox("Automatically avoid subject overlap", variant.design.auto_text_placement !== false,
       checked => save({auto_text_placement: checked}));
     autoPlacement.dataset.textAutoPlacement = "true";
@@ -4175,9 +4555,16 @@
       input.addEventListener("input", () => updatePosition(false));
       input.addEventListener("change", () => updatePosition(true));
     }
-    controls.append(bounds);
-    const section = el("section", "studio-section");
-    section.append(el("h3", null, "Lettering and placement"), controls);
+    const exact = el("details", "studio-subgroup");
+    exact.append(el("summary", null, "Exact position (%)"), bounds);
+    sizeBox.append(exact);
+    styleBox.append(buildStyleSection(variant, status));
+    const section = el("section", "studio-section studio-text-appearance");
+    section.append(
+      studioGroup("Style", "text-style", [styleBox]),
+      studioGroup("Colours", "text-colours", [colourBox]),
+      studioGroup("Size & position", "text-size", [sizeBox]),
+    );
     return section;
   }
 
@@ -4351,7 +4738,7 @@
         // Visibility, order and cutout tools live in the Layers panel and Layer section.
 
         const crop = el("div", "studio-layer-crop");
-        crop.appendChild(el("h4", null, "Crop"));
+        crop.appendChild(el("h4", "studio-subheading", "Crop"));
         const cropGrid = el("div", "studio-crop-grid");
         const cropInputs = {};
         const cropValues = { left: layer.source_crop.x, top: layer.source_crop.y,
@@ -4453,7 +4840,7 @@
           });
           bindLiveAdjustment(zoom, updateCrop);
           for (const input of Object.values(cropInputs)) input.addEventListener("input", drawWindow);
-          const label = el("label", "studio-control-label", "Zoom inside crop");
+          const label = el("label", "studio-control-label", "Zoom");
           label.append(zoom);
           crop.insertBefore(viewport, cropGrid);
           crop.insertBefore(label, cropGrid);
@@ -4673,21 +5060,23 @@
       }
     }
     const defaults={brightness:1,contrast:1,saturation:1,warmth:0,tint:0,sharpness:1,colorize:"#8055dd",colorize_amount:0};
+    const hintFor = {warmth: "Cool → warm", tint: "Green → magenta", colorize_amount: "Colour wash strength"};
     const controls=(title,settings,persist) => {
       const save = changes => {
         settings = {...settings, ...changes};
         persist(settings);
       };
       const body=el("div");
-      for (const [key,label,min,max] of [["brightness","Brightness",0,2],["contrast","Contrast",0,2],["saturation","Saturation",0,2],["warmth","Warmth (cool → warm)",-1,1],["tint","Tint (green → magenta)",-1,1],["sharpness","Sharpness",0,3],["colorize_amount","Colour wash strength",0,1]]) {
-        const row=el("label","studio-treatment-slider",label),slider=el("input"),value=el("output");
+      for (const [key,label,min,max] of [["brightness","Brightness",0,2],["contrast","Contrast",0,2],["saturation","Saturation",0,2],["warmth","Warmth",-1,1],["tint","Tint",-1,1],["sharpness","Sharpness",0,3],["colorize_amount","Wash",0,1]]) {
+        const row=el("label","studio-slider-row studio-adjust-row"),slider=el("input"),value=el("output");
+        row.append(el("span",null,label)); if (hintFor[key]) row.title = hintFor[key];
         slider.dataset.adjustment=key; slider.type="range"; slider.min=min; slider.max=max; slider.step="0.05"; slider.value=settings[key] ?? defaults[key]; slider.setAttribute("aria-label",`${title}: ${label}`);
         const paint=()=>{value.textContent=`${Math.round(Number(slider.value)*100)}%`;}; slider.addEventListener("input",paint);paint();
         bindLiveAdjustment(slider,()=>save({[key]:Number(slider.value)})); row.append(slider,value);body.append(row);
       }
       const wash=el("input");wash.type="color";wash.dataset.adjustment="colorize";wash.value=settings.colorize || defaults.colorize;wash.setAttribute("aria-label",`${title}: Colour wash`);
       bindLiveAdjustment(wash,()=>save({colorize:wash.value}));
-      const label=el("label",null,"Colour wash ");label.append(wash);body.append(label,ghostButton(`Reset ${title.toLowerCase()}`,()=>{
+      const label=el("label","studio-colour-row");label.append(el("span",null,"Wash colour"),wash);body.append(label,ghostButton(`Reset ${title.toLowerCase()}`,()=>{
         save({...defaults});
         for (const input of body.querySelectorAll("input")) {
           input.value = defaults[input.dataset.adjustment];
@@ -4695,7 +5084,7 @@
         }
       }));
       body.classList.add("studio-control-stack");
-      return studioDisclosure(title,body);
+      return studioGroup(title, `adjust-${target}-${title}`, [body], {open: false});
     };
     if (target === "background") {
       section.append(controls("Colour & light", {...design.background_adjustments,
@@ -4707,7 +5096,7 @@
         settings => saveVariantEdit(variant.variant_id, {design: {...design, subject_adjustments: settings}}, status)));
     } else {
       const layer = design.layers.find(item => item.layer_id === target);
-      if (layer) section.append(controls("Selected image", layer.adjustments || {}, settings =>
+      if (layer) section.append(controls("Colour & light", layer.adjustments || {}, settings =>
         saveVariantEdit(variant.variant_id, {design: {...design,
           layers: design.layers.map(item => item.layer_id === target ? {...item, adjustments: settings} : item),
         }}, status)));

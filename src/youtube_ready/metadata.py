@@ -46,22 +46,82 @@ class LLMChapters(BaseModel):
     chapters: list[Chapter] = Field(default_factory=list)
 
 
-def _call_ollama(model: str, prompt: str) -> dict:
+# Ollama's default context window is only a few thousand tokens and it silently
+# drops the *start* of anything longer, so a long transcript prompt would reach
+# the model mostly truncated. We size num_ctx to each request, rounded up to a
+# few fixed buckets so Ollama doesn't reload the model on every call.
+CONTEXT_BUCKETS = (8192, 16384, 32768)
+DEFAULT_NUM_PREDICT = 8192
+# Keep the model in memory between the 4-6 calls a single run makes.
+OLLAMA_KEEP_ALIVE = "15m"
+
+
+def context_window_for(prompt_chars: int, num_predict: int = DEFAULT_NUM_PREDICT) -> int:
+    """Smallest bucket that holds the prompt (~3 chars per token, conservative) plus the reply."""
+    needed = prompt_chars // 3 + num_predict + 512
+    for bucket in CONTEXT_BUCKETS:
+        if needed <= bucket:
+            return bucket
+    return CONTEXT_BUCKETS[-1]
+
+
+def ollama_chat(
+    model: str,
+    messages: list[dict],
+    *,
+    schema: dict | None = None,
+    temperature: float | None = None,
+    num_predict: int = DEFAULT_NUM_PREDICT,
+) -> str:
+    """One place for every Ollama request: right-sized context, schema-constrained
+    JSON when a schema is known, thinking disabled (Qwen3.x / Gemma 4 otherwise
+    spend the token budget reasoning before the JSON), model kept warm."""
     import ollama
 
-    response = ollama.chat(
-        model=model,
-        messages=[{"role": "user", "content": prompt}],
-        format="json",
-        # The thumbnail-variant prompt asks for three variants, each carrying a
-        # full nested assessment/composition/advice object — a large response.
-        # Ollama's per-model default num_predict can be small enough to cut
-        # that off mid-object, which then fails json.loads with a "line N
-        # column 1" error and forces the (much lower quality) heuristic
-        # fallback. Ask for enough headroom that a real request finishes.
-        options={"num_predict": 8192},
-    )
-    return json.loads(_extract_json_object(response["message"]["content"]))
+    prompt_chars = sum(len(str(message.get("content", ""))) for message in messages)
+    options: dict = {"num_predict": num_predict, "num_ctx": context_window_for(prompt_chars, num_predict)}
+    if temperature is not None:
+        options["temperature"] = temperature
+    kwargs = {
+        "model": model,
+        "messages": messages,
+        "format": schema or "json",
+        "options": options,
+        "keep_alive": OLLAMA_KEEP_ALIVE,
+    }
+    try:
+        response = ollama.chat(think=False, **kwargs)
+    except Exception as exc:  # noqa: BLE001 - older servers/models reject the think flag
+        if "think" not in str(exc).lower():
+            raise
+        response = ollama.chat(**kwargs)
+    return response["message"]["content"]
+
+
+def _call_ollama(model: str, prompt: str, *, schema: dict | None = None, temperature: float | None = None) -> dict:
+    content = ollama_chat(model, [{"role": "user", "content": prompt}], schema=schema, temperature=temperature)
+    return json.loads(_extract_json_object(content))
+
+
+def invoke(
+    call: Callable[..., dict], model: str, prompt: str, *, schema: type[BaseModel] | None = None,
+    temperature: float | None = None,
+) -> dict:
+    """Call a backend, passing the response schema/temperature only to callables that
+    accept them (test doubles and older callables keep the plain (model, prompt) form)."""
+    import inspect
+
+    extra: dict = {}
+    try:
+        params = inspect.signature(call).parameters
+    except (TypeError, ValueError):
+        params = {}
+    accepts_kwargs = any(p.kind is p.VAR_KEYWORD for p in params.values())
+    if schema is not None and (accepts_kwargs or "schema" in params):
+        extra["schema"] = schema.model_json_schema()
+    if temperature is not None and (accepts_kwargs or "temperature" in params):
+        extra["temperature"] = temperature
+    return call(model, prompt, **extra)
 
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n?(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -177,7 +237,7 @@ def _generate_mlx_vlm(bundle: tuple, prompt: str, images: list[str] | None = Non
     return result.text if hasattr(result, "text") else str(result)
 
 
-def _call_mlx(model: str, prompt: str) -> dict:
+def _call_mlx(model: str, prompt: str, **_ignored) -> dict:
     """Run a local Hugging Face model directly in-process via Apple's MLX framework."""
     kind, bundle = _load_mlx(model)
     text = _generate_mlx_vlm(bundle, prompt) if kind == "vlm" else _generate_mlx_lm(bundle, prompt)
@@ -299,7 +359,7 @@ def build_packaging_brief(
     if len(source) > MAX_SOURCE_CHARS:
         source = _summarize_long_transcript(source, model, call)
     try:
-        return PackagingBrief.model_validate(call(model, _brief_prompt(source, context)))
+        return PackagingBrief.model_validate(invoke(call, model, _brief_prompt(source, context), schema=PackagingBrief, temperature=0.3))
     except (Exception, ValidationError):
         return PackagingBrief(core_topic=_title_seed(transcript), primary_subjects=[_title_seed(transcript)])
 
@@ -444,7 +504,7 @@ def generate_chapters(
     try:
         if len(source) > MAX_SOURCE_CHARS:
             source = _summarize_long_transcript(source, model, call)
-        proposed = LLMChapters.model_validate(call(model, _chapters_prompt(source, transcript.duration, context, brief)))
+        proposed = LLMChapters.model_validate(invoke(call, model, _chapters_prompt(source, transcript.duration, context, brief), schema=LLMChapters, temperature=0.3))
     except (Exception, ValidationError):
         return fallback_chapters(transcript)
     return normalize_chapters(proposed.chapters, transcript)
@@ -636,25 +696,35 @@ def generate_metadata(
                 call=call,
                 source=source,
             )
-            generated = LLMMetadata.model_validate(
-                call(model, _prompt(source, transcript.duration, context, brief, channel_name))
-            )
             from youtube_ready.titles import generate_titles
 
-            first_pass = [
-                TitleSuggestion(title=_trim_title(item.title), reason=item.reason.strip())
-                for item in generated.titles[:3]
-                if item.title.strip()
-            ]
-            # A dedicated title pass: more candidates grounded in transcript facts,
-            # scored and picked per motivation; the first-pass titles compete too.
-            titles, ranked = generate_titles(
-                transcript, brief=brief, model=model, call=call, source=source, extra=first_pass,
-                seed=_trim_title(_title_seed(transcript), PREFERRED_TITLE_MAX),
-            )
+            # Small local models occasionally return a thin or malformed reply;
+            # one retry is far cheaper than discarding a whole long video's AI output.
+            last_error: Exception | None = None
+            for _attempt in range(2):
+                try:
+                    generated = LLMMetadata.model_validate(
+                        invoke(call, model, _prompt(source, transcript.duration, context, brief, channel_name), schema=LLMMetadata, temperature=0.5)
+                    )
+                    first_pass = [
+                        TitleSuggestion(title=_trim_title(item.title), reason=item.reason.strip())
+                        for item in generated.titles[:3]
+                        if item.title.strip()
+                    ]
+                    # A dedicated title pass: more candidates grounded in transcript facts,
+                    # scored and picked per motivation; the first-pass titles compete too.
+                    titles, ranked = generate_titles(
+                        transcript, brief=brief, model=model, call=call, source=source, extra=first_pass,
+                        seed=_trim_title(_title_seed(transcript), PREFERRED_TITLE_MAX),
+                    )
+                    if len(titles) < 2 or not generated.description.strip():
+                        raise ValueError("metadata model returned too little usable content")
+                    break
+                except (Exception, ValidationError) as exc:  # noqa: PERF203
+                    last_error = exc
+            else:
+                raise last_error or ValueError("metadata model returned no usable content")
             title_options = [TitleSuggestion(title=c.title, reason=f"{c.strategy}: {', '.join(c.notes[:2])}") for c in ranked[:9]]
-            if len(titles) < 2 or not generated.description.strip():
-                raise ValueError("metadata model returned too little usable content")
             hashtags = _with_channel_hashtag(_normalize_hashtags(generated.hashtags), channel_name)
             # A model that forgets tags (or returns very few) shouldn't sink the whole
             # package: top up from the brief's search phrases and transcript keywords.

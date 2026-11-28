@@ -283,6 +283,24 @@ class ImageAdjustments(BaseModel):
     colorize_amount: float = Field(default=0, ge=0, le=1)
 
 
+class ShadowStyle(BaseModel):
+    """Drop shadow settings. ``None`` distance/blur = scale automatically with the element."""
+
+    color: str = Field(default="#000000", pattern=r"^#[0-9a-fA-F]{6}$")
+    opacity: float = Field(default=.75, ge=0, le=1)
+    blur: float | None = Field(default=None, ge=0, le=60)       # px on the 1280x720 canvas
+    distance: float | None = Field(default=None, ge=0, le=80)   # px
+    angle: float = Field(default=55, ge=-180, le=180)           # degrees; 0 = right, 90 = down
+
+
+class GlowStyle(BaseModel):
+    """Soft halo around an element. Empty colour = the design's glow colour/accent."""
+
+    color: str = Field(default="", pattern=r"^(#[0-9a-fA-F]{6})?$")
+    size: float = Field(default=22, ge=2, le=80)       # blur radius, px
+    strength: float = Field(default=1.0, ge=.2, le=3)  # >1 makes a denser halo
+
+
 class ThumbnailLayer(BaseModel):
     layer_id: str
     source_key: str  # "frame" or the basename of an uploaded asset; never a path
@@ -299,6 +317,8 @@ class ThumbnailLayer(BaseModel):
     opacity: float = Field(default=1.0, ge=0, le=1)
     shadow: bool = False
     glow: bool = False
+    shadow_style: ShadowStyle = Field(default_factory=ShadowStyle)
+    glow_style: GlowStyle = Field(default_factory=GlowStyle)
     rotation: float = Field(default=0, ge=-45, le=45)  # degrees, + = counter-clockwise
     name: str = Field(default="", max_length=40)  # creator's label in the Layers panel
     locked: bool = False  # locked layers can't be selected or moved on the canvas
@@ -344,6 +364,9 @@ class ThumbnailDesign(BaseModel):
     accent_2: str = Field(default="#ff7a00", pattern=r"^#[0-9a-fA-F]{6}$")
     text_gradient: bool = False   # emphasized words fade accent -> accent_2
     text_shadow: bool = False
+    text_shadow_style: ShadowStyle = Field(default_factory=lambda: ShadowStyle(opacity=.85))
+    text_glow: bool = False
+    text_glow_style: GlowStyle = Field(default_factory=lambda: GlowStyle(size=18))
     text_underline: bool = False  # brush swoosh under the last line
     text_hierarchy: bool = False  # set-up words small, highlighted punchline big
     text_rotation: float = Field(default=0, ge=-15, le=15)  # degrees, + = counter-clockwise

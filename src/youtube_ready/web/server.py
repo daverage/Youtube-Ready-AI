@@ -18,7 +18,16 @@ from fastapi.staticfiles import StaticFiles
 from youtube_ready import __version__
 from youtube_ready import branding as branding_store
 from youtube_ready import dictionary as dictionary_store
-from youtube_ready.ai_runtime import ensure_ai_runtime
+from youtube_ready.ai_runtime import (
+    INSTALL,
+    PULL,
+    ensure_ai_runtime,
+    setup_status,
+    start_ollama_install,
+    start_pull,
+    stop_started_runtime,
+)
+from youtube_ready.hardware import resolve_installed_model
 from youtube_ready.metadata import list_models
 from youtube_ready.models import BrandingProfile, TranscriptSegment
 from youtube_ready.pipeline import write_transcript_outputs
@@ -105,6 +114,44 @@ def start_ai(backend: str = Body("ollama"), model: str | None = Body(None)) -> d
     return ensure_ai_runtime(backend, model, start=True).as_dict()
 
 
+@app.get("/api/ai/setup")
+def ai_setup(backend: str = "ollama") -> dict:
+    """First-run panel: hardware, recommended model, what is installed, FFmpeg."""
+    if backend not in ("ollama", "mlx"):
+        raise HTTPException(400, f"unknown metadata backend {backend!r}")
+    return setup_status(backend)
+
+
+@app.post("/api/ai/pull")
+def ai_pull(backend: str = Body("ollama"), model: str = Body(...)) -> dict:
+    if backend not in ("ollama", "mlx"):
+        raise HTTPException(400, f"unknown metadata backend {backend!r}")
+    if not model.strip():
+        raise HTTPException(400, "model is required")
+    return start_pull(backend, model.strip())
+
+
+@app.post("/api/ai/install")
+def ai_install() -> dict:
+    """Install Ollama with the platform package manager (Homebrew / winget)."""
+    return start_ollama_install()
+
+
+@app.get("/api/ai/install")
+def ai_install_status() -> dict:
+    return INSTALL.as_dict()
+
+
+@app.get("/api/ai/pull")
+def ai_pull_status() -> dict:
+    return PULL.as_dict()
+
+
+@app.on_event("shutdown")
+def _shutdown_runtime() -> None:
+    stop_started_runtime()
+
+
 @app.post("/api/jobs")
 async def create_job(
     video: UploadFile,
@@ -113,7 +160,7 @@ async def create_job(
     language: str = Form(""),
     translate: bool = Form(False),
     ai: bool = Form(True),
-    metadata_model: str = Form("qwen2.5:7b-instruct"),
+    metadata_model: str = Form("auto"),
     metadata_backend: str = Form("ollama"),
     context: str = Form(""),
     thumbnails: bool = Form(False),
@@ -130,7 +177,7 @@ async def create_job(
         quality=quality,
         language=language.strip() or None,
         translate=translate,
-        metadata_model=metadata_model.strip() if ai and metadata_model.strip() else None,
+        metadata_model=resolve_installed_model(metadata_model, metadata_backend) if ai else None,
         metadata_backend=metadata_backend,
         context=context.strip() or None,
         thumbnails=thumbnails,

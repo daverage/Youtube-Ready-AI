@@ -27,7 +27,13 @@ def _progress(message: str) -> None:
 @click.option("--whisper-model", default=None, help="Override the Whisper model name or local model path.")
 @click.option("--language", default=None, help="Spoken language code, such as en; auto-detected by default.")
 @click.option("--translate", is_flag=True, help="Translate speech to English while transcribing.")
-@click.option("--metadata-model", default="qwen2.5:7b-instruct", show_default=True, help="Local model name for chapters/metadata.")
+@click.option(
+    "--metadata-model",
+    default="auto",
+    show_default=True,
+    help="Local model name for chapters/metadata. 'auto' picks the best installed model for this machine "
+    "(see `youtube-ready-setup`).",
+)
 @click.option(
     "--metadata-backend",
     type=click.Choice(["ollama", "mlx"]),
@@ -92,3 +98,66 @@ def main(
 
 if __name__ == "__main__":
     main()
+
+
+@click.command()
+@click.option("--backend", type=click.Choice(["ollama", "mlx"]), default="ollama", show_default=True)
+@click.option("--yes", "-y", is_flag=True, help="Download the recommended model without asking.")
+@click.option("--check", is_flag=True, help="Only report status; never download anything.")
+def setup_main(backend: str, yes: bool, check: bool) -> None:
+    """Check this computer, install Ollama if needed, and download the recommended model."""
+    from youtube_ready.ai_runtime import PULL, ollama_install_command, setup_status, start_ollama_install, start_pull
+
+    status = setup_status(backend)
+    rec = status["recommendation"]
+    hw = rec["hardware"]
+    gpu = hw["gpu_name"] or "none detected"
+    click.echo(f"Computer: {hw['os']} {hw['machine']}, {hw['ram_gb']:g} GB RAM, GPU: {gpu}"
+               + (f" ({hw['vram_gb']:g} GB)" if hw["vram_gb"] else ""))
+    ffmpeg = status["ffmpeg"]
+    click.echo(f"FFmpeg:   {'ok (' + ffmpeg['source'] + ')' if ffmpeg['available'] else 'MISSING - thumbnails will be skipped'}")
+    click.echo(f"Whisper:  {status['transcription']['label']}")
+    click.echo(f"Recommended model: {rec['label']} -> {rec['model']} (~{rec['download_gb']} GB)")
+    click.echo(f"  {rec['reason']}")
+
+    if backend == "ollama" and not status["ollama_installed"]:
+        hint = status["install_hint"]
+        click.echo("\nOllama (the free local AI runtime) is not installed. The app works without it, using rule-based titles/chapters.")
+        command = ollama_install_command(interactive=True)
+        if command is None or check:
+            click.echo(f"To enable AI: {hint['text']}\n  {hint['url']}\n  or: {hint['command']}")
+            click.echo("Then run `youtube-ready-setup` again.")
+            return
+        if not yes and not click.confirm("Install Ollama now?", default=True):
+            return
+        click.echo("Installing Ollama...")
+        result = start_ollama_install(wait=True, interactive=True)
+        click.echo(f"  {result['message']}")
+        if result["status"] != "done":
+            raise click.ClickException("Ollama install failed; see the message above.")
+        status = setup_status(backend)
+    if status["recommended_installed"]:
+        click.echo("\nThe recommended model is installed. You're all set.")
+        return
+    if status["auto_model"]:
+        click.echo(f"Currently 'auto' would use: {status['auto_model']}")
+    if check:
+        return
+    if not yes and not click.confirm(f"\nDownload {rec['model']} now?", default=True):
+        return
+    click.echo("Downloading (this can take a while)...")
+    last = ""
+    import threading
+
+    thread = threading.Thread(target=lambda: start_pull(backend, rec["model"], wait=True), daemon=True)
+    thread.start()
+    while thread.is_alive():
+        thread.join(1.0)
+        state = PULL.as_dict()
+        line = f"  {state['message']}" + (f" {state['percent']}%" if state["percent"] is not None else "")
+        if line != last:
+            click.echo(line)
+            last = line
+    if PULL.status != "done":
+        raise click.ClickException(PULL.message or "download failed")
+    click.echo(f"Done. {rec['model']} is ready; `--metadata-model auto` (the default) will use it.")
